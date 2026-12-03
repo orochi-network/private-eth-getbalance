@@ -36,7 +36,19 @@ today** and there is a **live GCP deployment** (below).
 - Store writes go through the verified fp ∧ `key_tag` scan
   (`risepir-server/src/verified.rs`, ADR-0017) — never call the store's
   key-addressed `update`/`delete` directly (fp-only first-match corrupts
-  colliding entries).
+  colliding entries). A *shadowed* key (a foreign entry with the same
+  fingerprint precedes its own in probe order) is written slot-addressed:
+  `locate` returns its `(bucket, slot)` and the server applies a
+  `SlotMutation` through `CuckooKVStore::apply_mutation`, logged in commit
+  order like any other write (ADR-0055). Never write a slot you did not
+  locate by fp ∧ `key_tag`.
+- **A quarantined key is never answered (ADR-0056).** Keys the server cannot
+  place (`TableFull`) or tell apart (`DuplicateTag`, a within-block identity
+  alias) go into a public quarantine set (`GET /quarantine`, size in
+  `x-risepir-quarantine`). Every client must check it **after decoding, for
+  every outcome** — `NotFound` (`0x0` in complete mode), another account's
+  balance, a failed checksum — and return an error, never a number. A new
+  client path that maps `NotFound` to `0x0` must do the same.
 
 ## Build & test
 
@@ -67,7 +79,7 @@ today** and there is a **live GCP deployment** (below).
   `.cargo/config.toml`'s `[build] rustflags` for the x86_64 host target
   only, without editing that file or touching any other target's own
   rustflags — unlike plain `RUSTFLAGS`, which overrides *every* rustflags
-  source, including the `wasm32` target's, and breaks `cargo run -p xtask
+  source, including the `wasm32` target's, and breaks `cargo run --locked -p xtask
   --release -- web`'s wasm build if that step is ever run this way (deploy.md
   §5.13 has the verified failure and the verified fix). This does not
   change `.cargo/config.toml`'s default, which stays `native` for every
@@ -80,9 +92,9 @@ today** and there is a **live GCP deployment** (below).
   API. No kernel, hash lineage, or geometry moved with it, so every claim
   above still holds for the *current* tag too, except literal bit-identity
   to `0f3b99b`, which the sampler diff breaks; see ADR-0046.
-- Gates, in escalating strength: `cargo test --workspace` (fast, run always) →
-  `cargo run -p xtask --release -- conformance` (byte-exact vs ground truth) →
-  `cargo test -p risepir-feed --release -- --ignored` (live: trace parsing vs an
+- Gates, in escalating strength: `cargo test --locked --workspace` (fast, run always) →
+  `cargo run --locked -p xtask --release -- conformance` (byte-exact vs ground truth) →
+  `cargo test --locked -p risepir-feed --release -- --ignored` (live: trace parsing vs an
   independent provider) → a `mainnet --partial` smoke run (deploy.md §1). Run
   the live ones after touching the feed or the apply path. Report real output.
 - Touching the browser client (`crates/risepir-wasm`, `web/`) adds two more:
@@ -98,7 +110,7 @@ today** and there is a **live GCP deployment** (below).
   the rayon kernels via its own default-on `parallel` feature. A new crate
   depending on it needs that forwarding feature or it silently builds the scalar
   kernels the numbers were not measured against (ADR-0019).
-- CI (`.github/workflows/`, ADR-0021) enforces `cargo clippy --workspace
+- CI (`.github/workflows/`, ADR-0021) enforces `cargo clippy --locked --workspace
   --all-targets -- -D warnings` + the tests on every push, conformance and the
   browser gate (mock mode, real headless Chromium) on PRs, and runs the live
   gate plus the `fuzz/` targets nightly (on the fork, not on upstream; see the
@@ -178,7 +190,7 @@ client --pir-url http://host:8645
                               a remote PIR server (address never leaves it)
 mock/mainnet --web web        also serve the browser front end on the PIR port
                               (ADR-0019); build it first with
-                              `cargo run -p xtask --release -- web`
+                              `cargo run --locked -p xtask --release -- web`
 probe --pir-url <url> --queries-csv <p> --blocks-csv <p>
                               client-side measurement campaign against a live
                               deployment: one long-lived product session (one
@@ -351,9 +363,11 @@ K≈310 on the e2-highmem-8, 2026-07-31). `docs/deployment-numbers.md` carries
 the full table.
 
 It is **public** at <https://demo.risepir.org> (Caddy + Let's Encrypt in front
-of a loopback-only `:8645`; deploy.md §3.7), with the old
-`private-eth-getbalance.duckdns.org` still served alongside it during the
-overlap. Only 80/443 are open — `:8545` and `:8645` are never reachable from
+of a loopback-only `:8645`; deploy.md §3.7). The old
+`private-eth-getbalance.duckdns.org` name is no longer served (ADR-0066), the
+edge sends HSTS, runs with no Caddy admin API (config changes are `caddy
+validate` then `systemctl restart caddy`, never `reload`), and answers `404`
+for `/metrics` and `/status` (operator-only, over SSH). Only 80/443 are open — `:8545` and `:8645` are never reachable from
 outside (re-verified 2026-08-17, §5.9, with `:443` as a positive control —
 a timeout on the private ports means nothing unless the public one answered
 from the same machine at the same time).
@@ -393,7 +407,7 @@ compiled for the *old* CPU and `cargo build` cannot tell `target-cpu=native`
 changed, so it silently reuses stale kernels — always `cargo clean` (or
 clone fresh) before the first build on a new machine. And `web/client.wasm`
 is a build artifact, absent from a fresh clone — `--web web` fails at
-startup (`web/client.wasm: No such file`) until `cargo run -p xtask
+startup (`web/client.wasm: No such file`) until `cargo run --locked -p xtask
 --release -- web` runs once.
 
 ```bash

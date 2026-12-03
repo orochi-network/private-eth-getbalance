@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_feed::{Feed, MockConfig, MockFeed};
 use risepir_http::{NodeState, PirHttpClient};
@@ -37,18 +38,20 @@ use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
 use crate::private_eth::PrivateEth;
 use risepir_proto::keccak256;
 
-/// SCF geometry constants for the demo deployment. `LWE_DIM` is well
-/// below `SimpleConfig::default()`'s 1275: this deployment is a few
-/// thousand accounts (`DemoConfig::num_genesis_keys`), so the reshaped
-/// per-segment matrices are already small, and a smaller `lwe_dim` keeps
-/// every `/answer` call (and the background follow loop's per-block hint
-/// patch) fast enough for an interactive demo — the same trade-off
-/// `risepir-http`'s own test suite makes (`tests/http.rs`'s `LWE_DIM`).
-/// Security is not the point of Stage 0.4's demo; wiring correctness is.
+/// SCF geometry constants for the demo deployment. `LWE_DIM` is
+/// `SimpleParams::DEFAULT_LWE_DIM` (1275), the deployed dimension, not a
+/// reduced one: the mock server's clients — the native front end and the
+/// browser `risepir_init` — refuse any setup bundle below the client policy's
+/// LWE floor (`risepir_http::wire::ClientPolicy`, ADR-0062), which is exactly
+/// that default. The deployment is a few thousand accounts
+/// (`DemoConfig::num_genesis_keys`), so the reshaped per-segment matrices
+/// are small and the full dimension still keeps every `/answer` call (and
+/// the background follow loop's per-block hint patch) fast enough for an
+/// interactive demo.
 const ARITY: u32 = 2;
 const BUCKET_SIZE: u32 = 4;
 const FINGERPRINT_BITS: u32 = 32;
-const LWE_DIM: u32 = 512;
+const LWE_DIM: u32 = SimpleParams::DEFAULT_LWE_DIM;
 
 fn value_codec() -> ValueCodec {
     ValueCodec {
@@ -77,6 +80,8 @@ pub struct DemoConfig {
     pub chain_id: u64,
     /// Opt-in proxy target for denied methods (`docs/plan.md` ADR-0012).
     pub proxy_upstream: Option<String>,
+    /// `--allow-host` / `--allow-origin` for the JSON-RPC port (ADR-0067).
+    pub rpc_guard: crate::rpc::RpcGuard,
     /// [`MockConfig::seed`].
     pub seed: u64,
     /// [`MockConfig::num_genesis_keys`].
@@ -111,6 +116,7 @@ impl Default for DemoConfig {
             pir_port: 8645,
             chain_id: 1,
             proxy_upstream: None,
+            rpc_guard: crate::rpc::RpcGuard::default(),
             seed: 0x5249_5345_5049_5232, // "RISEPIR2" in ASCII — fixed, so the demo is reproducible run to run
             num_genesis_keys: 5_000,
             changes_per_block: 40,
@@ -136,6 +142,9 @@ pub struct DemoHandle {
     pub demo_accounts: Vec<([u8; 20], u128)>,
     /// Whether the browser front end is being served (ADR-0019).
     pub web_served: bool,
+    /// The PIR node, so a caller (the integration tests) can drive its
+    /// state — e.g. raise an integrity halt ([`NodeState::halt`]).
+    pub node: Arc<NodeState>,
 }
 
 /// The fixed list of known demo accounts (module docs explain why these
@@ -295,7 +304,7 @@ pub async fn spawn(cfg: DemoConfig) -> DemoHandle {
         .await
         .expect("bind JSON-RPC port");
     let rpc_addr = rpc_listener.local_addr().expect("RPC local_addr");
-    let rpc_router = crate::rpc::router(private_eth);
+    let rpc_router = crate::rpc::router(private_eth, cfg.rpc_guard);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(rpc_listener, rpc_router).await {
             logln!("risepir-rpc: fatal: JSON-RPC listener crashed: {e}");
@@ -308,5 +317,6 @@ pub async fn spawn(cfg: DemoConfig) -> DemoHandle {
         pir_addr,
         demo_accounts,
         web_served,
+        node: node_state,
     }
 }

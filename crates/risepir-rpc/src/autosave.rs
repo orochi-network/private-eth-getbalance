@@ -46,6 +46,19 @@
 //! 64 Ki-cell chunks — the PR #6 constraint). Peak RSS during an autosave
 //! is identical to peak RSS during the existing shutdown save.
 //!
+//! # No writes while halted (ADR-0054)
+//!
+//! Once the node has raised an integrity halt
+//! ([`NodeState::is_halted`]) the state it holds may be wrong, so none of
+//! [`StateSaver::maybe_save`], [`StateSaver::save_now`] (the shutdown save
+//! included) or [`StateSaver::append_delta`] writes anything: the on-disk
+//! base and journal stay at whatever was last saved *before* the halt. The
+//! old comment that "a state that just failed reconciliation is never the
+//! one being persisted" was false for the shutdown save, which wrote the
+//! suspect store, its hints, and rotated the journal over the last good one.
+//! Each refusal is logged once. Whether to *start* from what is on disk is
+//! `crate::halt`'s job (the `<state>.halted` marker).
+//!
 //! # The delta journal (`docs/adr/README.md` ADR-0026)
 //!
 //! Beside the periodic full save, this module also owns the current
@@ -61,7 +74,8 @@
 //! rather than trusting a journal that might predate the base it sits
 //! beside.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use risepir_http::NodeState;
@@ -70,6 +84,7 @@ use tokio::time::Instant;
 
 use crate::journal::{self, JournalWriter};
 use crate::state::{self, StateError};
+use crate::state_mac::StateKey;
 
 /// Serializes every state save for one `--state` path and decides when a
 /// periodic one is due. Shared (via `Arc`) between the follow loop (which
@@ -93,6 +108,18 @@ pub struct StateSaver {
     /// a fresh base), so it lives here rather than being re-threaded
     /// through every [`Self::append_delta`] / rotation call.
     plaintext_bits: u32,
+    /// `<path>`'s halt marker ([`crate::halt::marker_path_for`]) — derived
+    /// once, handed to [`crate::halt::persist_halt`] by the follow loop.
+    halt_marker_path: PathBuf,
+    /// `<path>`'s quarantine sidecar ([`crate::quarantine::path_for`],
+    /// ADR-0056).
+    quarantine_path: PathBuf,
+    /// The state-authentication key, when one is configured (ADR-0069):
+    /// every save then also installs `<path>.mac`.
+    key: Option<StateKey>,
+    /// Whether the "refusing to write: halted" line has been logged — once
+    /// per process, not once per refused call.
+    halt_logged: AtomicBool,
     inner: tokio::sync::Mutex<SaverInner>,
 }
 
@@ -167,6 +194,10 @@ pub enum SaveOutcome {
     },
     /// The interval has not elapsed yet (or autosave is disabled).
     NotDue,
+    /// The node has raised an integrity halt ([`NodeState::is_halted`]):
+    /// nothing was written, and nothing will be for the rest of this
+    /// process (ADR-0054).
+    Halted,
     /// Another save is currently running ([`StateSaver::maybe_save`]
     /// never waits — the next loop iteration will try again).
     Busy,
@@ -200,6 +231,7 @@ impl StateSaver {
     /// any (`None` is entirely normal — e.g. a fresh partial bootstrap has
     /// no base to bind a journal to yet; the first successful save's
     /// rotation starts one).
+    #[allow(clippy::too_many_arguments)] // one argument per deployment fact; a builder would only rename them
     pub fn new(
         path: PathBuf,
         codec: ValueCodec,
@@ -208,11 +240,18 @@ impl StateSaver {
         last_saved_block: Option<u64>,
         plaintext_bits: u32,
         initial_journal: Option<JournalWriter>,
+        key: Option<StateKey>,
     ) -> Self {
         let journal_path = journal::journal_path_for(&path);
+        let halt_marker_path = crate::halt::marker_path_for(&path);
+        let quarantine_path = crate::quarantine::path_for(&path);
         Self {
             path,
             journal_path,
+            halt_marker_path,
+            quarantine_path,
+            key,
+            halt_logged: AtomicBool::new(false),
             codec,
             complete,
             interval,
@@ -234,6 +273,66 @@ impl StateSaver {
                 journal_records_since_save: 0,
             }),
         }
+    }
+
+    /// Where this saver's integrity-halt marker lives (`<state>.halted`).
+    pub fn halt_marker_path(&self) -> &Path {
+        &self.halt_marker_path
+    }
+
+    /// Where this saver's quarantine sidecar lives (`<state>.quarantine`).
+    pub fn quarantine_path(&self) -> &Path {
+        &self.quarantine_path
+    }
+
+    /// Persists `node`'s quarantine set to the sidecar, atomically and
+    /// fsynced — called by the follow loop **before** it journals a block
+    /// that added entries, so the sidecar is never older than the base plus
+    /// the journal (`crate::quarantine`). A no-op once `node` has raised an
+    /// integrity halt, and when the set is empty (nothing to protect; an
+    /// absent file means empty).
+    ///
+    /// If the write fails the journal is disabled for the rest of the run
+    /// (`CRITICAL`): a journal record for a block whose quarantine additions
+    /// are not on disk could replay, after a crash, into a store that serves
+    /// the quarantined key as an ordinary account. Serving is unaffected, and
+    /// the next base save retries the sidecar (and refuses to save without
+    /// it).
+    pub async fn persist_quarantine(&self, node: &NodeState) {
+        if self.refuse_while_halted(node, "quarantine sidecar write") {
+            return;
+        }
+        let q = node.with_server(|s| s.quarantine().clone()).await;
+        if q.is_empty() {
+            return;
+        }
+        let path = &self.quarantine_path;
+        if let Err(e) = run_blocking(|| crate::quarantine::write(path, &q, self.key.as_ref())) {
+            crate::mainnet::critical(&format!(
+                "could not write the quarantine sidecar {} ({e}) — disabling the journal for the                  rest of this run so no block that added quarantine entries is journaled without                  them; the next state save will retry the sidecar",
+                path.display()
+            ));
+            let mut guard = self.inner.lock().await;
+            guard.journal = None;
+            guard.journal_broken = true;
+        }
+    }
+
+    /// `true` (and logs once) iff `node` has raised an integrity halt — the
+    /// gate every writer below checks first.
+    fn refuse_while_halted(&self, node: &NodeState, what: &str) -> bool {
+        if !node.is_halted() {
+            return false;
+        }
+        if !self.halt_logged.swap(true, Ordering::Relaxed) {
+            logln!(
+                "risepir-rpc mainnet: integrity halt: refusing to write {} ({what}) — the state held \
+                 in memory may be wrong; the on-disk state file and journal stay at what was last \
+                 saved before the halt (ADR-0054)",
+                self.path.display()
+            );
+        }
+        true
     }
 
     /// The configured interval (zero = periodic saves disabled).
@@ -270,7 +369,12 @@ impl StateSaver {
     /// serving is entirely unaffected; durability degrades to whatever
     /// `--save-interval` the operator configured, never to a wrong
     /// answer.
-    pub async fn append_delta(&self, delta: &BlockDelta, num_items_after: u64) {
+    ///
+    /// A no-op once `node` has raised an integrity halt (module docs).
+    pub async fn append_delta(&self, node: &NodeState, delta: &BlockDelta, num_items_after: u64) {
+        if self.refuse_while_halted(node, "journal append") {
+            return;
+        }
         let mut guard = self.inner.lock().await;
         if guard.journal_broken {
             return;
@@ -328,6 +432,9 @@ impl StateSaver {
     /// expected to keep following regardless (a failed save costs
     /// restart speed, never correctness — the next interval retries).
     pub async fn maybe_save(&self, node: &NodeState) -> Result<SaveOutcome, StateError> {
+        if self.refuse_while_halted(node, "autosave") {
+            return Ok(SaveOutcome::Halted);
+        }
         if self.interval.is_zero() {
             return Ok(SaveOutcome::NotDue);
         }
@@ -352,7 +459,15 @@ impl StateSaver {
         node: &NodeState,
         reason: &str,
     ) -> Result<SaveOutcome, StateError> {
+        if self.refuse_while_halted(node, reason) {
+            return Ok(SaveOutcome::Halted);
+        }
         let mut guard = self.inner.lock().await;
+        // Re-checked under the lock: a save queued behind another one must
+        // not write because the halt landed while it waited.
+        if self.refuse_while_halted(node, reason) {
+            return Ok(SaveOutcome::Halted);
+        }
         self.save_with(&mut guard, node, true, reason).await
     }
 
@@ -376,14 +491,41 @@ impl StateSaver {
                 if !force && last_saved == Some(block) {
                     return Ok((SaveOutcome::Unchanged { block }, None));
                 }
+                // The sidecar first: a base file must never exist without the
+                // quarantine set that goes with it (`crate::quarantine`).
+                // With a key the sidecar is written even when empty (an
+                // absent one cannot be told from a deleted one,
+                // `crate::quarantine`, ADR-0069).
+                if !server.quarantine().is_empty() || self.key.is_some() {
+                    run_blocking(|| {
+                        crate::quarantine::write(
+                            &self.quarantine_path,
+                            server.quarantine(),
+                            self.key.as_ref(),
+                        )
+                    })
+                    .map_err(|e| {
+                        StateError::Io(format!(
+                            "writing the quarantine sidecar {}: {e}",
+                            self.quarantine_path.display()
+                        ))
+                    })?;
+                }
                 logln!(
                     "risepir-rpc mainnet: saving state ({reason}) at block {block} to {} ...",
                     self.path.display()
                 );
                 // block_in_place keeps the minutes-long file write from
                 // starving the runtime worker this task occupies.
-                let report =
-                    run_blocking(|| state::save(server, &self.codec, self.complete, &self.path))?;
+                let report = run_blocking(|| {
+                    state::save(
+                        server,
+                        &self.codec,
+                        self.complete,
+                        &self.path,
+                        self.key.as_ref(),
+                    )
+                })?;
                 Ok((
                     SaveOutcome::Saved {
                         block,
@@ -415,6 +557,7 @@ impl StateSaver {
                         *digest,
                         *block,
                         self.plaintext_bits,
+                        self.key.as_ref(),
                     ) {
                         Ok(w) => {
                             guard.journal = Some(w);

@@ -16,7 +16,7 @@ priors, not orders — better paths get taken and recorded (new ADRs in
 |---|---|
 | Tests | 513 across 8 crates (as of 2026-09-03); `xtask conformance` (byte-exact, network-free); live feed gate; web e2e + headless-browser gates |
 | CI | `.github/workflows/` — clippy `-D warnings`, tests, rustdoc `-D warnings`, wasm32 check on every push; conformance on PRs; live gate + fuzz nightly (scheduled on the fork, ADR-0051); `cargo-deny` |
-| Fuzzing | 5 coverage-guided targets: every wire decoder, `BlockDelta`, the state-file loader |
+| Fuzzing | 7 coverage-guided targets: every wire decoder, `BlockDelta` (+ client ingest), the state-file loader and journal reader behind their checksums, journal replay; committed seeds in `fuzz/seeds/` |
 | License | dual MIT/Apache-2.0, inherited by every crate |
 | Threat model | `docs/threat-model.md` (ADR-0020) — per-adversary guarantees and stated non-guarantees |
 | Timeouts / limits | both listeners: body caps + request timeouts; `/setup` concurrency cap; client side: per-endpoint response caps + connect/stall timeouts |
@@ -110,7 +110,9 @@ SECURITY/CONTRIBUTING; E4 README; clippy-clean workspace.
    code-delivery chain) is in threat model §4.2. **Narrowed 2026-08-17**: the
    free DuckDNS hostname gave way to `demo.risepir.org`, a registered domain
    on a static IP, with DNSSEC and CAA — the "buys a domain it controls"
-   mitigation §4.2 had only recommended. **Closed 2026-08-17** (ADR-0043): the
+   mitigation §4.2 had only recommended; the DuckDNS name stopped being served
+   in the ADR-0066 edge hardening (HSTS, no Caddy admin API, operator-only
+   `/metrics`/`/status`). **Closed 2026-08-17** (ADR-0043): the
    **always-on apex page** at `risepir.org` is live on Cloudflare Pages — not
    this VM — so a cited URL survives the VM being stopped and its certificate
    lapsing. Verified serving over a valid certificate while the VM was

@@ -125,6 +125,12 @@ sync(from_block) → (coalesced delta, E')     # identical bytes for every clien
 Epoch = block (ADR-0004): all of a block's changes fold into **one** hint patch and
 **one** delta bundle (not ~300, as the upstream one-epoch-per-mutation path would).
 
+A third, address-free read rides along (ADR-0056): `GET /quarantine` →
+`count:u32-le ‖ count × 32B`, the public list of keys the server could not place
+or tell apart; `/answer`, `/head`, `/setup` and `/sync` carry
+`x-risepir-quarantine: <count>` so a client refetches only when it changes. Every
+client checks it after decoding, for every outcome, and errors for a listed key.
+
 ### 3.5 The value field (ADR-0009) — a 64-bit-effective fingerprint + integrity
 
 The SCF keeps its **32-bit** positioning fingerprint (`fingerprint_bits = 32`,
@@ -139,12 +145,16 @@ value = key_tag(32b) ‖ balance(96b) ‖ checksum(16b)          // widths tunab
   fingerprint" decision **with no upstream change** and at **identical cost** to a
   true 64-bit SCF fingerprint (same total slot bits, so same `cells_per_slot`). See
   ADR-0009 for why this beats changing the primitive's fingerprint type to `u64`.
-- `checksum = H(balance)` catches LWE decode corruption of the balance cells.
+- `checksum = H(balance)` catches accidental corruption of the balance cells (16 bits, unkeyed, so a deliberate forger passes it with probability about 2⁻¹⁶ per attempt).
 
 Client scan order per candidate slot: SCF-fp match → `key_tag` match (*is this our
 key?* — mismatch ⇒ keep scanning ⇒ `NotFound` ⇒ `0x0`) → `checksum` match (*did the
 balance decode cleanly?* — mismatch ⇒ `DecodeFailed` ⇒ **error, never `0x0`**). This
-distinction is what keeps a corrupted read from silently becoming a wrong balance.
+distinction keeps a corrupted *balance* cell from becoming a wrong balance. It does not
+cover a corrupted fingerprint or `key_tag` cell, which makes the scan miss and reads as
+`0x0` in complete mode: the client's noise-margin self-check (ADR-0064) turns unstructured
+corruption of that kind into an error, but a shift by an exact multiple of the plaintext
+scale is undetectable without verifiable PIR (threat model §4.2).
 
 `H₂`/`H` are any fast hash (e.g. xxh3 with distinct seeds). Widths are tunable knobs
 in the geometry tool; defaults above give 64-bit FP resistance and 2⁻¹⁶ corruption
@@ -270,11 +280,11 @@ apply time, answer latency, and setup time.
 | hazard | enforcement |
 |---|---|
 | balance ≥ 2^balance_bits | hard-fail at ingest, never truncate (ADR-0009) |
-| fp-only store op hits a colliding foreign entry | verified fp ∧ `key_tag` scan before every update/delete; absent-delete = no-op; shadowed/duplicate → loud `FingerprintAmbiguity` (ADR-0017) |
-| cuckoo false positive | 64-bit effective fingerprint → ~2⁻⁶⁰ (§3.5); conformance includes nonexistent addrs |
-| decode corrupts a balance cell | value checksum → `DecodeFailed` (error), never a number |
+| fp-only store op hits a colliding foreign entry | verified fp ∧ `key_tag` scan before every update/delete; absent-delete = no-op; shadowed key → written slot-addressed (ADR-0055); `TableFull` / duplicate fp ∧ tag / a within-block identity alias → quarantined, public list, every client errors for it (ADR-0056) |
+| cuckoo false positive | 64-bit effective fingerprint → ~2⁻⁶⁰ **for non-adversarial keys** (§3.5; account keys are attacker-chosen, so a grinding adversary is handled by ADR-0055/0056, threat model §7); conformance includes nonexistent addrs |
+| decode corrupts a balance cell | noise-margin self-check (ADR-0064) and value checksum → an error, not a number. Not caught: a shift by an exact multiple of the plaintext scale, which can force a present account to read as absent (`0x0`, complete mode) and is undefended without verifiable PIR (threat model §4.2) |
 | step-4/5 ordering | `ordering_trap_is_real`; conformance includes created-during-run accounts |
-| feed misses withdrawals | `prestateTracer ⊕ block.withdrawals[]`; per-block reconcile vs archive RPC (`sync.md`) |
+| feed misses withdrawals | `prestateTracer ⊕ block.withdrawals[]`; sampled reconcile plus a withdrawal-list cross-check against the reference block at each checkpoint (ADR-0059/0060, `sync.md`); detection, not prevention |
 | client behind / server stalled | label the block; report stalled; resync outside the ring window; never guess |
 | coalesced delta out of range | assert `0 ≤ cell+Δ < p` in the codec (free integrity check) |
 | malformed/hostile bytes | validate every length before allocating |

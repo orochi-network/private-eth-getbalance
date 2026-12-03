@@ -168,7 +168,7 @@ async function boot() {
   // are the context an answer has to be read in, so they must never be
   // absent (or, worse, briefly blank) at the moment the query box appears.
   if (!session.complete) $("limit-partial").classList.remove("hidden");
-  await refreshState();
+  await pollHead();
   await loadSuggestions();
 
   $("boot").classList.add("hidden");
@@ -178,7 +178,7 @@ async function boot() {
   // to the ready arrangement (query+state left, wire right) — a class
   // toggle `style.css` reads, nothing about fetches or timing.
   $("grid-main").classList.remove("is-boot");
-  setInterval(refreshState, 12_000);
+  setInterval(pollHead, 12_000);
   $("address").focus();
 }
 
@@ -338,14 +338,31 @@ function setLivePill(state, text) {
   $("live-text").textContent = text;
 }
 
-async function refreshState() {
+/// What the last `GET /head` showed. `renderState` paints from this and
+/// never touches the network; only `pollHead` rewrites it.
+let lastProbe = { head: null, reachable: true, halted: null };
+
+/// The one place the page asks the server where it is: `GET /head`, then
+/// the liveness pill, then a repaint. Called at boot and by the 12 s timer
+/// and by nothing else. In particular a lookup never calls it, whatever the
+/// lookup's outcome (#63): an immediate `/head` after a successful answer and
+/// none after a failed one would let a server that corrupts chosen response
+/// regions read, from request timing alone, whether the client accepted the
+/// answer, which narrows the queried row.
+async function pollHead() {
   if (!session) return;
   let head = null;
   let reachable = true;
+  // An integrity halt (ADR-0054) answers `503 halted: <kind> at block <n>`
+  // on every data route: the server is up but has deliberately stopped
+  // answering, which is not the same as unreachable.
+  let halted = null;
   try {
     head = await session.head();
-  } catch {
+  } catch (e) {
     reachable = false;
+    const m = /: 503 (halted: [^\n]{0,120})/.exec(String(e?.message ?? ""));
+    if (m) halted = m[1];
   }
 
   if (head !== null) {
@@ -353,15 +370,31 @@ async function refreshState() {
       headWatch = { block: head, since: Date.now() };
     }
   }
+  lastProbe = { head, reachable, halted };
 
+  const { stalled } = headStatus();
+  if (halted) setLivePill("err", "server halted");
+  else if (!reachable) setLivePill("err", "server unreachable");
+  else if (stalled) setLivePill("warn", `stalled at block ${head.toLocaleString("en-US")}`);
+  else setLivePill("ok", `following · block ${head.toLocaleString("en-US")}`);
+
+  renderState();
+}
+
+function headStatus() {
   const stalledFor = (Date.now() - headWatch.since) / 1000;
   // Mainnet blocks are ~12 s; finalization advances in epochs, so allow a
   // generous margin before calling it stalled rather than crying wolf.
-  const stalled = reachable && stalledFor > 15 * 60;
+  return { stalledFor, stalled: lastProbe.reachable && stalledFor > 15 * 60 };
+}
 
-  if (!reachable) setLivePill("err", "server unreachable");
-  else if (stalled) setLivePill("warn", `stalled at block ${head.toLocaleString("en-US")}`);
-  else setLivePill("ok", `following · block ${head.toLocaleString("en-US")}`);
+/// Repaint the state panel from what the session and the last `pollHead`
+/// already hold. Local only — no request of any kind — so it is safe to call
+/// after every lookup outcome (#63).
+function renderState() {
+  if (!session) return;
+  const { head, reachable, halted } = lastProbe;
+  const { stalledFor, stalled } = headStatus();
 
   const rows = $("state-rows");
   rows.replaceChildren();
@@ -369,12 +402,12 @@ async function refreshState() {
     row(
       "Data set",
       session.complete
-        ? tagged(tag("complete", "tag-ok"), " — absence means exactly 0")
+        ? tagged(tag("complete", "tag-ok"), " — absence is reported as 0")
         : tagged(tag("partial", "tag-warn"), " — absence means unknown"),
     ),
     row(
       "Server head",
-      head === null ? "unreachable" : `block ${head.toLocaleString("en-US")}`,
+      head === null ? (halted ? "halted" : "unreachable") : `block ${head.toLocaleString("en-US")}`,
       reachable ? "" : "error",
     ),
     row("Hint pinned at", `block ${session.pinnedBlock.toLocaleString("en-US")}`),
@@ -385,7 +418,16 @@ async function refreshState() {
     row("Block meaning", "latest finalized — about 13 minutes behind a block explorer"),
   );
 
-  if (!reachable) {
+  if (halted) {
+    rows.append(
+      row(
+        "Status",
+        `the server stopped answering after an integrity check failed (${halted}). It will not return ` +
+          "balances until its operator re-bootstraps it.",
+        "error",
+      ),
+    );
+  } else if (!reachable) {
     rows.append(row("Status", "the PIR server is not responding; answers below may be stale", "error"));
   } else if (stalled) {
     // Stalled is a caution, not a failure — the server may simply be
@@ -417,7 +459,7 @@ async function loadSuggestions() {
   // mock was true, and had been wrong on the live set since 2026-07-26).
   $("suggestions-note").textContent = session.complete
     ? "Recently updated accounts this server tracks (public chain data) — or type any address; " +
-      "this set is complete, so anything absent is exactly 0."
+      "this set is complete, so an absent address is reported as 0."
     : "Accounts this server has seen change recently (public chain data). It cannot tell which of " +
       "these — if any — you go on to query.";
 
@@ -608,11 +650,35 @@ async function lookup(event) {
             "refuses to guess rather than return a possibly-wrong balance.",
         ),
       ]);
+    } else if (e instanceof PirError && /noise-margin/.test(e.message)) {
+      // The answer failed the client's own self-check (ADR-0064): corrupted,
+      // tampered with, or decoded against a hint that does not match. Same
+      // rule as below -- no "try again" in the copy (#63).
+      showResult([
+        errorBlock(
+          "Could not complete the lookup. ",
+          "The answer failed the client's integrity self-check (possibly corrupted or tampered " +
+            "with, or decoded against a hint that does not match), so no balance is shown." +
+            // The saved hint was dropped (ADR-0065); only a reload fetches a fresh one.
+            (e.hintEvicted
+              ? " The hint saved in this browser was removed, so reload the page to download a fresh one."
+              : ""),
+        ),
+      ]);
     } else if (e instanceof PirError) {
+      // Integrity-type failures (a rejected or corrupted answer) land here.
+      // The copy never suggests retrying them: a user who re-queries only on
+      // failure tells a corrupting server which responses it corrupted (#63).
       showResult([errorBlock("Could not complete the lookup. ", e.message)]);
     } else {
       showResult([errorBlock("Unexpected failure. ", String(e.message ?? e))]);
     }
+    // The same local-only repaint the success path ends with (#63): a failed
+    // lookup must not differ on the wire from a successful one, and neither
+    // asks the server anything here. No automatic retry, either — a retry
+    // would be a second query whose existence depends on the outcome.
+    renderBlockStrip();
+    renderState();
     return;
   } finally {
     // Re-enabled on *every* exit, not once per outcome. The two
@@ -689,7 +755,7 @@ async function lookup(event) {
       asof.textContent =
         `As of finalized block ${result.atBlock.toLocaleString("en-US")}` +
         (result.status === STATUS.ZERO
-          ? " — this account is absent from the complete nonzero-balance set, which is exactly a zero balance."
+          ? " — reported absent from the complete nonzero-balance set; this report is unauthenticated (see the threat model)."
           : ".");
 
       const badge = document.createElement("span");
@@ -710,12 +776,25 @@ async function lookup(event) {
         ),
       );
       break;
+    case STATUS.QUARANTINED:
+      // ADR-0056: the server set this account aside. The read decoded to
+      // *something* (0, another account's balance, a bad checksum) but none
+      // of those is this account's balance, so none is shown.
+      nodes.push(
+        errorBlock(
+          "This account's balance is unavailable. ",
+          "The server could not place this account in its filter, or could not tell it apart from " +
+            "another account, so it has set it aside and publishes that fact. A private read of it " +
+            "would be meaningless, so this page will not show 0 or any other number for it.",
+        ),
+      );
+      break;
     case STATUS.DECODE_FAILED:
       nodes.push(
         errorBlock(
           "The answer did not decode cleanly. ",
-          "The value's checksum failed, so the balance cells came back corrupted. Reporting the " +
-            "number anyway is the one thing this system will not do.",
+          "The value's checksum did not match, so the balance cells came back corrupted. This page " +
+            "shows no number rather than one it knows is damaged.",
         ),
       );
       break;
@@ -724,9 +803,11 @@ async function lookup(event) {
   }
 
   showResult(nodes);
-  updateWirePanel(elapsed, result.atBlock);
+  updateWirePanel(elapsed, result.atBlock, result.serverComputeNs);
   renderBlockStrip();
-  refreshState();
+  // Local repaint only (#63): no `/head` here, so the traffic after `/answer`
+  // is the same for every outcome, whichever branch of the switch ran.
+  renderState();
 }
 
 // ── "Patched in place": blocks folded in since the hint was pinned ────
@@ -807,7 +888,7 @@ function renderBlockStrip() {
 
 // ── the "what the server saw" panel ─────────────────────────────────
 
-function updateWirePanel(elapsedMs, atBlock) {
+function updateWirePanel(elapsedMs, atBlock, serverComputeNs = null) {
   // Presentation only: after the first completed lookup the panel stops
   // describing what it *will* show and starts reporting what it *did*.
   $("wire-heading").textContent = "What the server saw";
@@ -816,7 +897,7 @@ function updateWirePanel(elapsedMs, atBlock) {
     "The server computed over every account it holds and returned a response only this page " +
     "can decrypt. It saw ciphertext, byte counts, and timing — and, like any web server, " +
     "the IP address it spoke to (see 04 below). The address you typed is not in the list " +
-    "above, in any form.";
+    "above, in the clear or hashed.";
 
   const rows = $("wire-rows");
   rows.replaceChildren();
@@ -832,8 +913,8 @@ function updateWirePanel(elapsedMs, atBlock) {
     row("Received", `${t.responseBytes.toLocaleString()} bytes, answered at block ${atBlock.toLocaleString("en-US")}`),
     row("Public delta pulled", `${t.deltaBytes.toLocaleString()} bytes (identical for every client)`),
     row(
-      "Addresses transmitted",
-      tagged(tag("none", "tag-ok"), " — not hashed, not truncated, not encrypted-for-them"),
+      "Plaintext addresses sent",
+      tagged(tag("none", "tag-ok"), " — not hashed, not truncated; the address exists only inside the encrypted query"),
       "hero",
     ),
     row(
@@ -843,6 +924,16 @@ function updateWirePanel(elapsedMs, atBlock) {
     ),
     row("Round trip", `${elapsedMs.toFixed(0)} ms`),
   );
+  // Only when the server sent `x-risepir-answer-compute-ns` (ADR-0039 §2);
+  // otherwise the panel is exactly what it was, with no placeholder.
+  if (serverComputeNs !== null) {
+    rows.append(
+      row(
+        "Server compute",
+        `${(serverComputeNs / 1e6).toFixed(0)} ms — the rest of the round trip is the network and this browser`,
+      ),
+    );
+  }
   $("wire").classList.remove("hidden");
 }
 
