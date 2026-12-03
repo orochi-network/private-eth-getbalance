@@ -257,24 +257,57 @@ withdrawals). A poisoned or subtly wrong feed writes well-formed wrong
 balances that every client-side check accepts — the ingest path is where
 *never-wrong-answer* currently stops.
 
-**Present defense — detection with bounded lag:** every `reconcile_every`
-blocks the server diffs a sample of that block's own touched accounts
-against an independent operator (publicnode) at the same explicit height; a
-mismatch is CRITICAL — the server stops following and keeps serving the last
-good block (`risepir-rpc/src/mainnet.rs`). The live feed gate
+**Present defense — detection with bounded lag:** on average once every
+`reconcile_every` blocks (each applied block independently runs a checkpoint
+with probability `1/reconcile_every`, from a process-private CSPRNG, so which
+blocks are checked is unpredictable to the feed provider; ADR-0059) the server
+diffs a uniform random sample of that block's own touched accounts — not the
+lowest addresses, as it did until ADR-0059 — plus, on a complete set, one
+withdrawal recipient, against an independent operator (publicnode) at the same
+explicit height; a
+mismatch is re-checked once (the reference is fetched again and our store
+re-read, so a transient provider disagreement does not take the service
+down), and a confirmed one is CRITICAL and **fails closed** (ADR-0054): the
+server stops following *and stops answering* — every data route returns
+`503` (`/healthz`, `/mode` and `/metrics` stay up), no state or journal is
+written again, and a persisted `<state>.halted` marker makes a restart refuse
+to resume on the suspect store (exit 78) until an operator re-bootstraps. The
+block that failed the check is already in the store, so "keep serving the last
+good block" was never available: there is no defined good block to roll back
+to (reconcile certifies a few accounts, not a block range, and clients have
+already ingested the deltas), and stopping is what keeps a wrong balance from
+being served (`risepir-rpc/src/mainnet.rs`, `risepir-http/src/node.rs`). The live feed gate
 (`cargo test -p risepir-feed --release -- --ignored`) independently
 cross-validates trace parsing. Assumes feed and reconcile providers do not
-collude; sampled, so a targeted single-account poisoning can win the lottery
-between checkpoints.
+collude. The sample is random, so it bounds **systematic** corruption (a feed
+that gets a fraction of accounts wrong) but not a **targeted** lie: a
+single-account, single-block falsification is caught with probability about
+`(1/8) x (2/300)` = 0.1% per lie at the defaults (~0.8% for a withdrawal
+recipient on a complete set). The deterministic checks do not depend on
+sampling and bound those: the block binding (ADR-0058, §6 below), the
+reference-side block cross-check at each checkpoint (ADR-0060, below), and the
+N-provider quorum (A3) as the end state. An account the feed *omits* from a
+block's change set is never a candidate, so sampling cannot see it; the block
+cross-check does, for every transaction sender.
 
-**Honest throughput:** at the defaults (`reconcile_every 30`,
-`reconcile_samples 8`) that is one checkpoint per ~6 min of chain time and up
-to 8 comparisons each — **~1,920 account comparisons per day** against a
-complete set of **204.7 M** accounts (2026-09-03; was 200.5 M). Say plainly
-what that is: not coverage, but
-a well-targeted smoke test, because the accounts it samples are exactly the
-ones the block just changed — precisely where a feed error would actually
-show up, not a uniform sample of the whole universe.
+**Honest throughput:** at the defaults (`reconcile_every 8`,
+`reconcile_samples 2`) that is a checkpoint on ~12.5% of blocks (~900 a day,
+one per ~96 s of chain time on average, at unpredictable heights) with 2
+comparisons each, plus one withdrawal recipient on a complete set: **~1,800
+(partial) to ~2,700 (complete) account comparisons per day** against a complete
+set of **204.7 M** accounts (2026-09-03; was 200.5 M) — 0.25 to 0.375 balance
+requests per block, plus one block request per checkpoint (ADR-0060), so 0.375
+to 0.5 reference requests per block in all, against 0.27 before (up to 0.625 to
+0.75 while a backlog of deferred addresses drains). Say plainly what that is: not coverage of the
+whole set, but a uniform sample of the accounts each checked block just
+changed — precisely where a feed error would actually show up. Against a feed
+that corrupts a fraction `f` of touched accounts, the expected time to first
+detection is about `1 / (0.25 f)` blocks: ~80 min at `f = 1%`, ~13 h at
+`f = 0.1%`; the chance of going a whole day unseen is about `1e-8` to `1e-12`
+at `f = 1%` and 7-17% at `f = 0.1%`. The store holds only `keccak256(address)`,
+so a uniform sample of the whole 204.7 M set is not possible without an address
+list. Before ADR-0059 the same ~1,920 comparisons a day were *predictable* (every
+30th block, the lowest 8 addresses) and so gave no assurance about any other account.
 
 **Observability of the check itself (ADR-0027):** the check can go dark —
 every fetch to the independent provider failing, e.g. a keyless tier refusing
@@ -283,10 +316,70 @@ indistinguishable from "checked and exact": both logged nothing and both
 reported success. `GET /healthz` now reports the reconcile check's own health
 (configured or not, last checkpoint, last *successful* checkpoint, running
 totals, consecutive dark checkpoints), a dark checkpoint always logs a
-warning, and a prolonged dark streak escalates to `CRITICAL` without halting
+warning, and a prolonged dark streak escalates to a `DEGRADED` log line
+(and `degraded=` on `/healthz`; ADR-0053 — `CRITICAL` is now reserved for
+what stops following, and a halt turns `/healthz` into a `503`) without halting
 — halting the follow loop because a third party is unreachable would convert
 that party's outage into this deployment's, for zero additional wrong-answer
-prevention. A value mismatch still halts, unconditionally, exactly as above.
+prevention. A value mismatch that survives its re-check still halts,
+unconditionally, exactly as above — and the cost of that is now explicit: an
+availability hit (503 until re-bootstrap, hours at the complete-set scale),
+chosen over serving a store known to disagree with an independent provider.
+
+**Availability of the feed itself (ADR-0057):** the feed and reconcile providers
+are also a denial-of-service surface. A provider (or an on-path party) that
+trickles bytes, or answers with an enormous body, used to freeze chain-following
+or exhaust memory. Every feed request now carries a per-method total deadline and
+a hard response-size cap, a breach falls through to the next endpoint like any
+other failure, and a reconcile checkpoint is bounded to 60 s of fetching, so such
+a provider costs freshness for the attempt and not the process. The caps are
+deliberately far above any observed response (a too-low cap would wedge
+following on a legitimate block); the memory bound is cap times `--prefetch`.
+
+**Block binding (ADR-0058):** each block is bound to the height asked for and
+its body to its trace before either is used. The body's `number` must equal
+`n`; the trace must have exactly one entry per body transaction (so "no
+changes" for a non-empty block is refused), with `txHash` matched at each index
+when present; `withdrawals` must be present from block 17,034,870 (Shanghai); and
+`hash`/`parentHash` must be well-formed. The follow loop also refuses to apply a
+block whose `parentHash` is not the hash of the block it applied just before
+(retry, then an integrity stop after three consecutive mismatches at one height).
+**What is not bound:** a feed that lies *consistently* in body and trace, since
+nothing in the binding checks a hash against an independent operator; and the
+first block after a restart, which has no previous hash in memory to link to.
+Both are left to the reference cross-check below and the sampled reconcile above.
+This closes inconsistency and omission (a buggy, mixed-endpoint or
+partially-answering feed), not a single lying provider.
+
+**Reference block cross-check (ADR-0060):** at each checkpoint the server also
+fetches the whole block (`eth_getBlockByNumber(n, true)`) from the reference and
+requires the feed's `hash`, `parentHash`, ordered transaction-hash list and
+withdrawals (address and amount, in order) to equal it, and every transaction
+sender the reference names to be in the feed's change set (a sender always pays
+gas, so its balance changes). This authenticates the block hash at checkpoints
+against an independent operator and, through the parent-hash chain above, every
+block back to the previous checkpoint; it detects deterministically, on a
+checkpointed block, a feed that omits a sender, drops or reorders a transaction,
+or invents, drops or alters a withdrawal. A mismatch is re-fetched once and then
+halts exactly like a value mismatch (ADR-0054). A reference that answers `null`,
+fails, is malformed or is too slow is dark, never a halt; a run of `null`s for
+blocks the feed calls finalized is reported as `degraded=reference_behind` (a
+lagging reference or a lying `finalized`). **Still not bound:** the balance diff
+of a non-sender account (a recipient, a contract touched by an internal call)
+and a sender's value, which only sampling reaches; blocks between checkpoints,
+whose contents are covered only by the hash chain; and a feed and reference that
+collude.
+
+**Zero inferred from absence (ADR-0061):** the one balance the feed derives from
+an omission (an account in the trace's `pre`, absent from `post`, so `0`) is
+confirmed against the reference **before** the block is applied. A contradicted
+zero holds the block back, and a third contradiction at one height stops
+following (`dead`: nothing wrong was applied). A reference that is unavailable or
+too far behind does not stall following: the block applies and the address is
+confirmed first at the next checkpoint, halting on a mismatch, so the unconfirmed
+window is *a buggy tracer and a dark reference at the same time*. **Still not
+bound:** the mirror rule (a post account without a `balance` field is untouched)
+trusts an omission too and is covered only by the sender check and sampling.
 
 **Planned strengthening (A3):** an N-provider quorum on each block's effects
 before apply — prevention rather than detection — extends the
@@ -310,6 +403,60 @@ the address and undoes the system. It is an operator audit tool, full stop.
 - **Fail loudly.** `NotFound` / `DecodeFailed` / `FingerprintAmbiguity` /
   `CorruptStoredValue` / strict-partial errors all exist so that no doubt is
   ever resolved by answering a number.
+- **Colliding keys are written in their own slot (ADR-0055).** Account keys
+  are attacker-chosen: a 1-wei transfer to any 20-byte string needs no
+  private key, so the "~2⁻⁶⁰ for random keys" estimate does not bound an
+  adversary who grinds. At the deployed geometry the candidate set is fixed
+  by `(idx0, fp)`, a 25 + 32 = 57-bit class. A pair of attacker keys in one
+  class costs about 2^28.5 hashes (birthday), and an attacker-vs-attacker
+  pair is all the old `Shadowed` halt needed: fund A, fund B, touch B again,
+  and the apply refused the write and stopped following. That is now
+  harmless. A key whose own entry (fp ∧ `key_tag`, the client's own
+  identity) sits behind a foreign same-fp slot is written *in place* through
+  the located `(bucket, slot)`, never through the store's fp-only first-match
+  `update`/`delete`, so the foreign entry is untouched and the delta, ring,
+  journal and rollback see an ordinary mutation (no format change).
+  What a grinding adversary can still reach is **quarantined**, not a halt
+  (ADR-0056): an identity-collision pair (same candidate set, fp and
+  `key_tag`, an 89-bit class, about 2^44.5) and `TableFull` (nine members of
+  one class saturate the bucket pair; at least 2^49). A targeted collision
+  against a chosen victim is 2^57 per victim, not practical.
+- **Unplaceable keys are quarantined, and clients fail loudly for them
+  (ADR-0056).** A key the server cannot place (`TableFull`) or cannot tell
+  apart from another (`DuplicateTag`, or a second key with the same identity
+  in one block) goes into a public, capped (1024) list instead of stopping
+  the follow loop; every later change or credit for it is skipped. Its PIR
+  read is meaningless — `NotFound` (`0x0` in complete mode) when it was never
+  placed, *another account's balance* for an alias, or a failed checksum — so
+  every client checks the list **after decoding, for every outcome** and
+  returns an error: the native client and JSON-RPC front end
+  (`RpcError::Quarantined`) and the browser (`STATUS_QUARANTINED`). The list
+  is public chain data, identical for every client and fetched wholesale
+  (`GET /quarantine`, the size advertised in `x-risepir-quarantine`), so it
+  adds no per-query information. A hostile server is bounded: the cap, the
+  exact length, and a header over the cap are all rejected before allocating.
+  Persisted in `<state>.quarantine`, never older than base plus journal; a
+  malformed sidecar refuses to start. **Residuals:** (1) an alias pair split
+  across blocks is not detected — that needs a map of every key — so its
+  second key overwrites the first's slot unflagged; only the two
+  attacker-chosen colliding keys are involved, and each reads a wrong balance
+  only for the other (a victim collision is 2^89 for an alias), but state it
+  honestly: the two attacker accounts can read each other's balance. A block
+  touching both is caught. (2) Clients that ignore the new header and
+  endpoint (old pages, old front ends) are unsafe only for a quarantined key,
+  which is attacker-created; ship the new wasm promptly. (3) A quarantined
+  key stays so until a re-bootstrap. (4) Past 1024 keys following stops
+  (`QuarantineFull`, a `Dead` stop). The alternative that closes (1) — a
+  key-bound checksum — changes the record format and forces a re-bootstrap;
+  it is a future ADR.
+- **A rejected block changes nothing (ADR-0052).** `apply_block` is
+  all-or-nothing: if any change or credit fails (`QuarantineFull`,
+  `CorruptStoredValue`, an unencodable balance, a credit overflow),
+  every store write the block already made is undone before the write lock
+  is released, so `/answer`, `/setup` and the next autosave or shutdown save
+  never see cells that the served hints do not describe. A failed block
+  halts the follow loop with the last good state intact; it never leaves a
+  half-applied store behind.
 
 ## 8. Residual risks, plainly
 
@@ -321,11 +468,17 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
 | Traffic analysis / timing correlation | **undefended** (§5) |
 | `GET /metrics`/`GET /status` publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata publicly | **same status as traffic analysis above, now ask-able without a network position** (§5, ADR-0039) — every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
-| Feed poisoning between reconcile checkpoints | detected with lag, sampled (§6) |
+| Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks (block binding, reference-block cross-check for senders and withdrawals, ADR-0058/0060) and A3 bound that |
+| A feed that omits an account's change | **a transaction sender or a withdrawal on a checkpointed block: detected deterministically** by the reference-block cross-check (§6, ADR-0060) and halted on; **any other account: undetected by sampling** (the candidates are the feed's own list) — bounded only by A3 |
+| A feed that lies consistently in body and trace (invented hash, transactions) | detected at the next checkpoint by the reference-block cross-check (§6, ADR-0060): the hash, and through the parent-hash chain every block since the last checkpoint; the contents of un-checkpointed blocks are not compared |
+| The reference is behind, or its block fetches fail | the cross-check is dark for that checkpoint — logged, `degraded=reference_behind` / `crosscheck_dark` on `/healthz`, never a halt (§6, ADR-0060) |
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3) |
 | Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
+| Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |
+| Two attacker-chosen alias keys split across blocks read each other's balance | **undefended, narrowed** (§7, ADR-0056) — detecting it needs a map of every key; only the two colliding attacker keys are affected; a victim collision is 2^89 |
+| An old client ignores `x-risepir-quarantine` | unsafe only for a quarantined (attacker-created) key — ship the new wasm promptly (§7) |
 | LWE noise corrupts an SCF fingerprint cell → silent `0x0` | inherent to the filter layer, documented (ADR-0009 residual) |
 | Side channels in client decode | best-effort branchless scan upstream; a constant-time audit is out of scope (upstream SECURITY.md) |

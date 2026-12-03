@@ -187,7 +187,7 @@ const RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(5
 /// actually breaks the lockstep. Deriving it from the address keeps this
 /// function pure and its behaviour reproducible in a test, which an
 /// `OsRng` or a `SystemTime` read would not.
-fn backoff_delay(attempt: u32, addr: &[u8; 20]) -> std::time::Duration {
+pub(crate) fn backoff_delay(attempt: u32, addr: &[u8; 20]) -> std::time::Duration {
     // Saturating, so an (unreachable) large `attempt` cannot overflow into
     // a tiny or absurd delay.
     let factor = 1u32
@@ -652,16 +652,22 @@ pub async fn run(
         }
 
         let key = keccak256(&addr);
+        // A quarantined key has no trustworthy slot (ADR-0056): there is
+        // nothing to correct, and any write to it is skipped anyway.
+        if node.is_quarantined(&key).await {
+            skipped += 1;
+            continue;
+        }
         let current = match node.balance_of(&key).await {
             Ok(v) => v.unwrap_or(0),
             Err(e) => {
-                logln!(
-                    "risepir-rpc mainnet: hard-refresh: CRITICAL: verified read for 0x{} failed ({e}) — stopping \
+                crate::mainnet::critical(&format!(
+                    "hard-refresh: verified read for 0x{} failed ({e}) — stopping \
                      this hard-refresh run; this indicates store corruption independent of this feature (the \
                      same class `reconcile`'s own verified read guards against), not anything this mechanism can \
                      safely paper over",
                     hex20(&addr)
-                );
+                ));
                 break;
             }
         };
