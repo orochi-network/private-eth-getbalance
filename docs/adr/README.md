@@ -286,7 +286,7 @@ fingerprint drops that to ~2⁻⁶⁰; the conformance run includes nonexistent 
 bound it. Nonzero-only storage removes the *systematic* gap; ADR-0009 handles the
 *probabilistic* one.
 
-### ADR-0017 — Revisit of ADR-0015 (user request): keep nonzero-only; close the delete hazard with *verified* store ops **[NEW]**
+### ADR-0017 — Revisit of ADR-0015 (user request): keep nonzero-only; close the delete hazard with *verified* store ops **[NEW]** **[AMENDED IN PART by ADR-0055 — a `Shadowed` key is no longer a loud write error; it is written slot-addressed — and by ADR-0056 — `DuplicateTag` quarantines the key instead of rejecting the block. `Corrupt` still rejects it]**
 
 **Context:** the user flagged ADR-0015 ("store only nonzero balances") as possibly
 wrong, proposing to store **all** account-balance pairs instead. The unease is
@@ -901,7 +901,7 @@ default (`--journal-restore` off, `--save-interval` unchanged) is
 byte-for-byte today's behavior plus a sidecar file and a report line, which
 is the point — the feature must be free to ignore before it is trusted to
 lean on.
-### ADR-0027 — Make the reconcile check's own health observable; escalate on prolonged darkness, never halt on it **[NEW]**
+### ADR-0027 — Make the reconcile check's own health observable; escalate on prolonged darkness, never halt on it **[NEW]** **[AMENDED IN PART by ADR-0053 — the prolonged-dark escalation logs `DEGRADED` (or one `INFO` line for a pure catch-up), not `CRITICAL`, and a reconcile halt turns `/healthz` into a `503`; everything else stands]**
 
 **Chosen:** track the cross-provider reconciliation check's own health —
 `ReconcileHealth` on `risepir-http`'s `NodeState`, guarded by its own
@@ -3185,7 +3185,7 @@ decode) is strictly more conservative than what actually matters here:
 | foreign slot collides on fp **and** `key_tag` | both 32-bit tests pass | foreign balance returned | **yes** — 2⁻⁶¹·⁴² |
 | noise corrupts a balance or checksum cell | `checksum` mismatch on a `key_tag`-matching slot | `DecodeFailed` | no |
 | noise corrupts an fp or `key_tag` cell of the real slot | scan misses | `NotFound` → `0x0` for a *complete* set | **yes** — ADR-0009's residual |
-| foreign fp-match shadows the key at *write* time | server's verified scan (ADR-0017) | loud `FingerprintAmbiguity`, block rejected | no |
+| foreign fp-match shadows the key at *write* time | server's verified scan (ADR-0017); the located slot is written directly (ADR-0055) | write lands in the key's own slot, foreign entry untouched | no |
 | stored slot fails its checksum at write time | verified scan | loud `CorruptStoredValue` | no |
 
 Only rows 2 and 4 are wrong answers, and row 4 is *complete-set-only* — partial
@@ -3789,6 +3789,12 @@ server timing a standing public default; a flag defaulting off keeps the
 public deployment's normal response shape unchanged and turns the headers
 on only for a campaign's duration.
 
+**Amended 2026-10-06.** The owner turned the flag on permanently for the
+public demo, so the page can show the server's compute time next to the
+browser's round trip. The argument above is unchanged: compute time is
+content-independent, and the client already observes the whole round
+trip. The flag still defaults off in the binary.
+
 **Rejected:** a separate timing ping alongside each `/answer` call to ask
 the server how long the real call took — it would travel its own path
 (its own TCP round trip, or, even with keep-alive, its own framing with
@@ -4198,3 +4204,140 @@ from either side.
   keeping it lets a maintainer re-run the live gate on upstream on demand.
 
 **Status:** implemented for orochi-network/private-eth-getbalance#41.
+
+### ADR-0052 — `apply_block` is all-or-nothing: an ordered undo log over the store's mutation log **[NEW — supersedes the "this is not a transaction" caveat in `RisePirServer::apply_block`'s docs]**
+
+**Context:** issue #57. `apply_block` wrote each change into the store's cells as it went, and on the first failing change only drained the mutation log. The cells of the earlier changes stayed written while the hints and `block` were not advanced. From that moment `/answer` computed over cells that no served hint described, and the next autosave or shutdown save persisted them. In complete mode a mis-decoded row reads as a fingerprint miss, which is a silent `0x0`.
+
+**Chosen:** `apply_block_reporting` keeps a block-local `Vec<SlotMutation>` and appends `store.drain_mutations()` after every change and credit, so the log is in exact commit order. On success that log is the input to the row-delta fold, unchanged. On failure `rollback` replays it in reverse, old and new swapped, through `CuckooKVStore::apply_mutation` and returns the original error. Reverse replay is exact because every slot write, kick chains and repeated writes to one slot included, was logged in the order it happened. Hints, `block` and the delta ring are only touched after the apply loop, and `NodeState` pushes to the ring only after `Ok` and holds the write lock across the call, so nothing else needs undoing and no reader sees the intermediate state. `apply_mutation` does not touch the store's private item counter, so `RisePirServer` carries `items_adjust: i64`, adjusted by the net insert/delete count of the undone log, and `num_items()` returns the sum. That count is persisted in the state file and in every journal record, so it must stay exact.
+
+**Consequences:**
+- No state-file, journal or wire format change. On the success path the mutations and their order are identical to before, so every delta is bit-identical.
+- A failed block now leaves the last good state intact: the follow loop halts, serving continues from it, and a save writes it. `full_rebuild` is no longer a repair for a partial apply.
+- A panic inside the store loop is not caught and is not rolled back. That is a separate fail-closed concern for the follow task, deliberately not solved with `catch_unwind` here.
+
+**Rejected:**
+- **A pre-validation pass.** It would only catch input-only errors (`Encode`, `BalanceOverflow`). `TableFull`, `Shadowed`, `Corrupt` and `DuplicateTag` depend on store state that earlier changes in the same block mutate, so an earlier insert can create the failure for a later change. A pass that does not replay the block is unsound.
+- **Snapshotting the cells.** `snapshot_cells` clones ~24 GB at the deployed geometry.
+- **Snapshotting the touched slots.** It needs the touched-slot set first, which is the undo log, so it is the same mechanism with more code.
+
+**Status:** implemented for #57.
+
+### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]** **[AMENDED IN PART by ADR-0054 — an integrity stop no longer leaves the service answering: the data routes return `503`, saves stop, and a persisted marker refuses a restart on the suspect state; the follow-loop funnel, `StopKind`, the heartbeat and the tri-state `/healthz` are unchanged]**
+
+**Context:** issue #70. `GET /healthz` returned `200` whatever the follow loop was doing. The loop itself was a detached `tokio::spawn` whose `JoinHandle` was dropped, and five `return` sites ended it silently (a prefetch block-number mismatch, two verified reads, a failed `apply_block`, a reconcile halt). Only the last one set any flag. A panic ended following with nothing recorded at all. The live log also held 295 `CRITICAL` lines, nearly all the benign reconcile dark/deferred streak of a catch-up, so a real `CRITICAL` was easy to miss.
+
+**Chosen:**
+- Every way out of the loop goes through one `stop_following(node, kind, msg)`, which logs the `CRITICAL`, records the kind and reason on `NodeState`, and clears `follow_alive`. `StopKind::Integrity` means state already applied may be wrong (reconcile mismatch or verified-read error, `CorruptStoredValue`, prefetch block-number inconsistency, a panicked follow task). `StopKind::Dead` means the store is known consistent at its head: any other `apply_block` error, since ADR-0052 makes a rejected block change nothing. The messages say which; an integrity stop no longer claims that serving "stays at the last good block", which was false because the block that failed the check is the one already applied.
+- The `JoinHandle` is kept and a small supervisor task awaits it. A normal return with no recorded reason is recorded as `Dead` ("follow loop returned unexpectedly"); a panic is `Integrity` (it can land mid-apply, so the store is unknown); a cancellation at shutdown records nothing. No `catch_unwind`.
+- The loop publishes a heartbeat in `NodeState`: a tick at the top of every iteration, retries included, and the time of the last applied block and of the last successful `finalized` poll.
+- `/healthz` is tri-state. **`200`**, first line `ok <head>` exactly as before, when healthy. **`200` with a `degraded=` line** for a reconcile dark streak at the existing escalation threshold, a broken journal, or reconcile switched off on a follow deployment. **`503`**, first line `unhealthy <reasons> <head>`, for a reconcile halt, a recorded stop of either kind, a follow loop that is not alive, no block applied for 900 s while behind `finalized`, or (caught up) no successful `finalized` poll for 900 s. A fresh process is measured from its own start until its first apply or poll. Deployments with no follow loop (`mock`, `demo`) skip every follow check. `/metrics` gains `risepir_follow_alive`, `risepir_follow_last_apply_unix`, `risepir_follow_last_poll_unix`, `risepir_follow_configured` and `risepir_healthy`.
+- `CRITICAL` is reserved for what stops following, stops answering, or detects corruption. The reconcile dark/deferred escalation logs `DEGRADED`; a streak made only of catch-up deferrals logs a single `INFO` line and is not repeated.
+
+**Why not lag-based:** a legitimate catch-up (a re-bootstrap, or a long outage) is hours behind `finalized` and applies roughly a block a second the whole time. Failing `/healthz` on lag would page on every restart. The apply-stall check measures progress, not distance, so a catch-up stays `200`. The `finalized` poll check is judged only once the head has caught up to the last `finalized` seen, because a replay applies blocks for hours without polling again. Lag stays a `/metrics` alert (`risepir_block_lag`).
+
+**Why stay up rather than exit on a stop:** a stopped loop leaves `/healthz` and `/metrics` as the only way to see why. Exiting would also feed `Restart=on-failure` and the start limit with a failure a restart cannot fix, and every restart repeats a state load of about 77 minutes on the deployed host. The listener-crash path still exits, which is right there: a dead listener with a live process is a silent outage.
+
+**Consequences:**
+- A `503` now appears where `200` used to. A monitor that read only the first line of a healthy response is unaffected; one that checked the status code now sees the stop. `mock` stays `200`, which the browser gate relies on.
+- `reconcile_halted` flips the status to `503`, so the existing `healthz_reports_halted_after_a_mismatch` test now expects it.
+- The service still answers after an integrity stop. Refusing to answer, a persisted halt marker, and gating the saver on it are a separate change (issue #56).
+- An external probe is still needed for "service down": nothing in the process can report its own absence.
+
+**Rejected:**
+- **Exiting the process on a stop.** See above.
+- **A lag threshold on `/healthz`.** See above.
+- **`catch_unwind` around the loop.** A panic mid-apply leaves the store in an unknown state, so recovering in place would be guessing. The supervisor records it as an integrity stop instead.
+- **Polling the `JoinHandle` from `/healthz`.** It would not see a loop that is wedged rather than ended; the heartbeat does.
+
+**Status:** implemented for #70 (the code part; the external probe and alerting are operator steps).
+
+### ADR-0054 — Fail closed on an integrity halt: stop answering, persist a marker, refuse to restart on it **[NEW]**
+
+**Context:** issue #56. When reconcile caught a mismatch, the block that failed the check was already applied, journaled and being served, and the follow loop merely stopped. The halt was an in-memory flag read only by `/healthz`. `/answer`, `/head`, `/sync` and the JSON-RPC front end kept answering from the store that had just been found wrong. The shutdown save (and any autosave tick before the loop exited) persisted that store and its hints and rotated the journal over the last good one. And a restart, which is routine on a spot instance, loaded the poisoned state and resumed following on top of it. The old log line said serving "stays at the last good block", which was false: it served the last *applied* block. ADR-0053 classified the stops and made them loud; it deliberately left the service answering.
+
+**Chosen:** an *integrity halt* is raised whenever the follow loop stops with `StopKind::Integrity` (a reconcile mismatch or verified-read error, `CorruptStoredValue`, a prefetch block-number inconsistency, a verified-read error while filtering credits or corrections, a panicked follow task). `StopKind::Dead` does not raise it: after ADR-0052 the store is consistent at its head, merely stale, and it keeps answering with `/healthz` at `503`.
+- **One source of truth.** `NodeState::halt(kind, reason)` records `{kind, reason, block, unix}` (first halt wins, idempotent) and sets an `AtomicBool`. `record_follow_stop(Integrity, ..)` and the reconcile mismatch path both end there. `risepir_reconcile_halted` stays, set only by a reconcile-kind halt; the new `risepir_integrity_halted` gauge covers every kind.
+- **Stop answering.** `/answer`, `/sync`, `/delta/{block}`, `/setup`, `/head` and `/recent` return `503` with `Retry-After: 3600`, `Cache-Control: no-store` and the body `halted: <kind> at block <n>`, classed `Halted` in the request-error metrics. Each handler checks the atomic first. The body carries fixed tokens only; the cause lives in `/healthz` and the marker. `/healthz`, `/mode`, `/metrics` and the static assets stay up, so the operator and the status page can see why. The in-process JSON-RPC front end calls `/head` first and maps the `503` to a `-32000 "server halted: ..."` error; the native client already treats any non-`200` as `ClientError::Status` with the body; the browser client already throws it, and the status page now names it.
+- **No state writes while halted.** `StateSaver::maybe_save`, `save_now` (the shutdown save included) and `append_delta` check `NodeState::is_halted()` and write nothing, logging once. The on-disk base and journal stay at whatever was last saved before the halt.
+- **Persist the halt.** The follow-loop funnel writes `<state>.halted`, a one-line JSON `{version, kind, reason, block, unix}`, atomically (tmp, fsync, rename, directory fsync). A write failure is logged `CRITICAL` and the in-memory halt stands.
+- **Refuse to restart on it.** `mainnet::spawn`, right after taking the state-path lock, checks the marker. Marker plus state file: print the marker and the recovery steps and exit with status 78. Marker without a state file (the operator deleted it to re-bootstrap): remove the stale marker and bootstrap. `ops/systemd/risepir.service` gets `RestartPreventExitStatus=78` so systemd does not spin on the refusal. Recovery is the already documented one, now enforced: delete the state file and re-bootstrap. Deleting only the marker is an explicit operator act for a halt that was investigated and found spurious. After a re-bootstrap the lineage epoch changes (ADR-0033), so any stale client gets a `409` and re-bootstraps itself; no new client logic.
+- **Re-confirm a mismatch before halting** (R-A §3.3). A confirmed mismatch now costs hours of downtime, so one disagreeing observation is not enough. On a mismatch `compare_one` fetches the reference once more and re-reads the store. If they now agree it logs `DEGRADED` and counts the sample as matched; if they still differ, or the re-check fetch fails (a mismatch that cannot be cleared stays one), it halts. One re-check, not a retry loop.
+
+**Why not roll back to a "last good block":** nothing defines one. Reconcile compares at most 8 accounts, drawn from the block's own changes, every 30 blocks, so a clean checkpoint certifies a handful of accounts, not the block 30 back; rolling back k blocks would serve unverified blocks while looking verified. A mismatch found while draining the deferred reservoir can implicate a block far older than the one being applied. And clients are the blocker: they have already ingested the deltas of the blocks being rolled back, the protocol has no negative delta, and `epoch = block` is monotone, so a retraction would need an inverse delta under a reused block number, which is a protocol change. Stopping, and re-bootstrapping into a new lineage, is the only recovery with defined semantics.
+
+**The availability trade-off, stated plainly:** a confirmed reconcile mismatch now means `503` on every data route until an operator deletes the state file and re-bootstraps, which is hours at the complete-set scale. Before, it meant serving a store known to disagree with an independent provider, which breaks the product's one binding rule. The re-confirm filters the transient cases that would otherwise cost that downtime for nothing. What it cannot filter is a real mismatch caused by the reference provider being wrong while the feed was right; reconcile cannot tell the two apart, so the cost is paid. Reconcile's strength (how many accounts it samples, #55) is a separate change and does not alter this policy.
+
+**Consequences:**
+- ADR-0053's "the service still answers after an integrity stop" no longer holds; every other ADR-0053 behaviour (funnel, `StopKind`, heartbeat, tri-state `/healthz`) is unchanged. `/healthz` gains `integrity_halted`, `integrity_halt_kind`, `integrity_halt_block`, `integrity_halt_unix` and `integrity_halt_reason`, appended after `degraded`, and an `integrity_halted` unhealthy reason for a non-reconcile halt.
+- `mock` and `demo` are never halted, so `/healthz` stays `200` for them.
+- The marker is also the second line of defence for a race the saver gate cannot close: a shutdown save that started in the instant before the halt landed. The state it wrote is then refused at the next start because the marker sits beside it.
+- Exit status 78 joins the exit codes an operator's supervisor must not blindly restart on.
+- `docs/threat-model.md` §6 and `docs/deploy.md` §4 describe the new behaviour.
+
+**Rejected:**
+- **In-process rollback.** See above.
+- **Staying up in a degraded "halted" mode after a restart,** serving only `/healthz`. It needs a second boot path that loads or fakes a `NodeState` for no gain over exit 78 plus the external probe. Revisit if the public page should say "halted" across a restart.
+- **Exiting the process on a halt.** Staying up keeps `/healthz` and `/metrics` readable and avoids a restart loop, as in ADR-0053. Only the *start* is refused.
+- **Halting on a single mismatch observation.** See the re-confirm above.
+
+**Status:** implemented for #56.
+
+### ADR-0055 — Slot-addressed writes for shadowed keys **[NEW — amends ADR-0017: a `Shadowed` key is written in place instead of rejecting the block]** **[AMENDED IN PART by ADR-0056 — `TableFull`, `DuplicateTag` and identity aliases no longer stop following; the key is quarantined and clients refuse it]**
+
+**Context:** issue #54. `verified::locate` classified a key whose own entry (fingerprint and `key_tag` both match) sat behind a foreign slot with the same 32-bit fingerprint as `Shadowed`, and `apply_change` turned that into `FingerprintAmbiguity { shadowed: true }`: the block was rejected and the follow loop stopped. The reason was that writes were delegated to `CuckooKVStore::update`/`delete`, which match on the fingerprint alone, first match in probe order, so they would have written the foreign slot. `locate` knew the own entry's `(bucket, slot)` and threw it away.
+
+That made the halt cheap. Account keys are attacker-chosen (a 1-wei transfer to any 20-byte string needs no private key), so an adversary grinds a pair of keys that share a candidate set and a fingerprint. The candidate set is fixed by `(idx0, fp)`: a 25-bit segment index and a 32-bit fingerprint at the deployed geometry, a 57-bit class, so a birthday search takes about 2^28.5 keccak256 + xxh3 evaluations. Then block n funds A, block n+1 funds B (an insert, which is fine; B lands behind A), block n+2 touches B again, and the apply fails. Three one-wei transfers stop following for good until an operator re-bootstraps. The issue's "~2^29" is this number; the earlier "~2^-60, years apart" framing is the figure for random keys only.
+
+**Chosen:** `Located::Own { balance, bucket, slot, shadowed }` carries the slot (the `Shadowed` variant is folded into it). In `apply_change`, an unshadowed key takes exactly the old path (`update`/`delete`/`insert`, byte for byte unchanged). A shadowed key is written by hand: `verified::slot_mutation` reads the slot's current fingerprint and value cells, builds a `SlotMutation` (an update keeps the fingerprint and replaces the value cells; a delete sets fingerprint `0` and zeroes the value cells, as the store does, because the PIR matvec needs freed slots all-zero), `CuckooKVStore::apply_mutation` writes it, and the mutation is appended to the block's ordered undo log after whatever the store itself had buffered. A delete takes one off `items_adjust`, since `apply_mutation` does not touch the store's counter. The store's own `pack_value_bytes_to_cells` is private, so `verified::value_bytes_to_cells` reimplements the documented layout (value cell `i` = bits `[i·pb, i·pb + n)` of the little-endian value bytes, `n = min(pb, value_bits − i·pb)`); tests pin it against `pack_slot_cells`/`unpack_slot_cells`, against the cells a real `insert` logged, and against what the store's own `update`/`delete` log.
+
+**Why widening the identity does not help:** the client's joint mask and `locate` use the same identity already (candidate set, 32-bit fingerprint, `key_tag`), so a shadowed key is unambiguous to both and reads were never wrong (`verified::get` ignores position). The defect was only the write path. A longer key tag would change the record layout and force a re-bootstrap for no effect on this failure.
+
+**Consequences:**
+- No wire, state-file, journal or cell-layout change. The mutation is an ordinary `SlotMutation` in the block's log, so the row-delta fold, the hint patch, the delta ring, the journal and ADR-0052's rollback treat it like any other write. Rollback's accounting (`new_fp != 0` minus `old_fp != 0` per undone mutation) reverses the `-1` of a slot-addressed delete exactly as it does an upstream delete; a test rolls back a block holding both.
+- The Shadowed halt costs the adversary nothing more than it did, and now achieves nothing. `ServerError::FingerprintAmbiguity { shadowed: true }` is kept in the enum and is no longer produced.
+- Residuals, restated for an adversary who grinds, with the work factors above: a **targeted** collision against a chosen victim account is 2^57 per victim, not practical. An **identity-collision (alias) pair** (same candidate set, fingerprint and `key_tag`; an 89-bit class) is about 2^44.5: the second key is indistinguishable from the first (`Own`), so it overwrites the first's slot, and a block touching both makes reconcile disagree. `DuplicateTag` is reachable from bootstrap, where `snapshot::ingest` inserts raw. **`TableFull`**: nine members of one `(idx0, fp)` class saturate the bucket pair and exhaust the kick budget, at least 2^49 work. All of these stay errors, and since ADR-0052 and ADR-0054 they fail closed: the block is rolled back (the store stays consistent at its head), following stops as a `Dead` stop, and `/healthz` returns 503. They cost the adversary far more than the 2^28.5 attack did. Quarantining the key that cannot be placed, with a client-visible signal, is a later change and needs its own ADR because it adds protocol surface.
+
+**Rejected:**
+- **Widening the identity** (a longer `key_tag`, or a key-bound checksum). See above; it changes record semantics and forces a re-bootstrap of the 24 GB store and a lockstep client. It would raise the alias cost (2^44.5 toward 2^52.5) and give the server an alias detector, so it stays a candidate for a future ADR.
+- **Patching upstream's `update`/`delete` to match on fingerprint and tag.** Closable in this layer with public API only, per the ADR-0001 posture.
+
+**Status:** implemented for #54 (Tier 1). Tier 2 (quarantine) is ADR-0056.
+
+### ADR-0056 — Quarantine unplaceable keys; clients fail loudly for them **[NEW — amends ADR-0055 and ADR-0017: `TableFull` and `DuplicateTag` no longer reject the block]**
+
+**Context:** issue #54, tier 2. After ADR-0055 a grinding adversary still stops following by two routes. **`TableFull`:** nine keys in one `(idx0, fp)` class saturate the bucket pair and exhaust the kick budget, at least 2^49 work; the insert returned `TableFull`, the block was rejected and the loop stopped. **Identity aliases:** two keys with the same candidate set, fingerprint and `key_tag` (an 89-bit class, about 2^44.5 by birthday) are the same key to the store and to every client. At apply time the second key is classified `Own` of the first's slot and silently overwrites it; `DuplicateTag` is reachable only from a bootstrap that inserted raw. Both are attacker-chosen keys at a cost an adversary can pay, and both are fail-closed but still an availability loss.
+
+The hard constraint: PIR hides which key a client asks about, so the server cannot tell *this* client that *its* key is special. And a quarantined key's read is not just absent. Never placed, it decodes to `NotFound`, which complete mode turns into `0x0` (`private_eth.rs`, `risepir-wasm`'s `session.rs`). An alias decodes to `Found(the other key's balance)`, since the checksum covers only the balance. So the guard has to run after decoding and cover every outcome.
+
+**Chosen:** keep following, publish what cannot be placed, and make every client refuse it.
+- **The set.** `RisePirServer` holds a quarantine set of address hashes: an insertion-ordered `Vec` plus a `HashSet`, capped at `QUARANTINE_CAP = 1024`. A block that would exceed the cap is rejected (`ServerError::QuarantineFull`, rolled back); `classify_apply_error` makes it a `Dead` stop, since the store is consistent. The cap bounds what an adversary can park and what a client will hold.
+- **What quarantines a key** (in `apply_change`, and the credit path): an insert that returns `TableFull`; `Located::DuplicateTag`; and a **within-block alias**. Every key a block touches is recorded under its identity `(fp, key_tag, candidate buckets)`; a second *different* key with the same identity in the same block quarantines both and skips the second write. The identity, not the `(bucket, slot)`, is the detector on purpose: it is the definition of an alias, and a slot map would be invalidated by cuckoo kicks. Every later change, credit or write for a quarantined key is skipped and counted (`BlockApplyReport::quarantined`); a credit's prior would be unknown anyway.
+- **Undoable.** The set's additions are part of the block's effect (ADR-0052): rollback truncates back to the length the block started at.
+- **Bootstrap.** The snapshot ingest used to call raw `store.insert` and `die` on any error, so a grind could block a re-bootstrap. `ingest_insert` runs each row through the verified `locate` scan: `TableFull`, a `DuplicateTag` or a row whose fp and `key_tag` already match a slot is quarantined, bounded by the cap. For an alias row only the later key is quarantined; the earlier key's slot still holds its own balance, so its reads stay correct.
+- **Persistence.** `<state>.quarantine` (`"RPQ" ‖ version:u8 ‖ count:u32-le ‖ count × 32B`), written atomically (tmp, fsync, rename, directory fsync) **before** the journal record of any block that added entries, and before every base save, so it is never older than base plus journal; the journal carries cell deltas and cannot rebuild it. Loaded at startup (absent = empty). A malformed file **refuses to start** and is never silently dropped, because dropping entries re-opens the wrong-answer window. It is reserved as a `--state` suffix, cleared with the stale `.halted` marker when the state file is gone (the re-bootstrap recomputes it), and gated by the ADR-0054 halt like every other write. If the sidecar write fails the journal is disabled for the run, so no block that added entries is journaled without them.
+- **Wire (additive).** `GET /quarantine` returns `application/octet-stream`, `count:u32-le ‖ count × 32B`, `Cache-Control: no-cache`, `503` while halted. `/answer`, `/head`, `/setup` and `/sync` carry `x-risepir-quarantine: <count>`; for `/answer` it is read under the same lock as the answer, so it is the count that answer was computed at. The count only grows within a process, so a client refetches when it differs and there is no race. The set is public chain data, identical for every client and fetched wholesale, so it carries no per-query information. The server sets no CORS headers (the web client is same-origin under `connect-src 'self'`), so nothing needs exposing.
+- **Clients** check after decoding, for `Found`, `NotFound` and `DecodeFailed` alike. `PirHttpClient` caches the list and refreshes it before any call returns when the count differs; `PrivateEth` returns `RpcError::Quarantined` (JSON-RPC `-32000`, "balance unavailable: the server has quarantined this account"); the wasm session returns `STATUS_QUARANTINED = 4` and the page says so. The wasm module also takes the advertised count and `finish` refuses (recoverably) while the held list is behind it, so the check does not rest on the host remembering to refetch. A hostile server is bounded: count over the cap, a body whose length is not `4 + 32·count`, a header above the cap or malformed, and a server advertising more keys than it serves are all errors, checked before allocating.
+- **Reconcile and hard-refresh** never sample a quarantined key (the store reads `0` for an unplaced key and another account's balance for an alias, which would halt a healthy deployment). `/healthz` reports `degraded=quarantine` (still `200`) and `quarantined_keys=<n>`; `/metrics` exports `risepir_quarantined_keys`; every insertion logs `CRITICAL`, an operator-visible attack or capacity signal.
+
+**Why not a record-format change now:** a key-bound checksum (make the existing 16-bit checksum cover `balance ‖ key`, or trade 8 balance bits for `key_tag` bits; 88 balance bits still hold 3.0e26 wei against a 1.2e26 supply) would raise the alias cost toward 2^52.5 and give the server an alias detector at write time. It changes record semantics, so it forces a re-bootstrap of the 24 GB store and a lockstep client. It stays a candidate for a future ADR; this change needs neither.
+
+**Residuals, stated plainly:**
+- **A cross-block alias is not detected.** Detecting it needs a map of every key (about 6 GB at 207M accounts). If key A was placed in an earlier block and its alias B is written alone in a later one, B overwrites A's slot and neither is quarantined. The only keys involved are the two attacker-chosen colliding ones: a targeted collision against an honest victim is 2^89 for an alias and 2^57 per victim for the shadowing class, neither practical. The exposure is that A reads B's balance and B reads its own, which an adversary who controls both gains nothing from. A block that touches both is caught.
+- **Old clients** ignore the header and the endpoint. They are safe for every ordinary key and unsafe only for a quarantined one, which is attacker-created, so there is no flag day. Ship the new wasm promptly.
+- **A transient quarantine is permanent.** A `TableFull` key stays quarantined after load drops; only a re-bootstrap re-evaluates it. The cap bounds the cost.
+- **A trusted-server assumption remains** for the list itself, as for every other answer (`docs/threat-model.md` §4.2): a malicious operator could withhold it, but could equally forge any balance.
+
+**Consequences:**
+- Additive wire: one endpoint and one header. No state-file, journal or cell-layout change, and no re-bootstrap.
+- `TableFull` and `DuplicateTag` no longer stop following. `QuarantineFull` is the one new apply error, a `Dead` stop.
+- `BlockApplyReport` gains `quarantined` and `quarantine_added`; `changes + credits` now equals `inserts + updates + deletes + noop_deletes + quarantined`. `NodeState::apply_block_reporting`'s outcome carries the keys added.
+- `docs/threat-model.md` §7/§8, `docs/deploy.md` and `docs/plan.md` describe the behaviour.
+
+**Rejected:**
+- **A tombstone entry** that fails its checksum so the client sees `DecodeFailed`. It needs a free slot in the key's candidate buckets, which is exactly what `TableFull` lacks, and for an alias one slot would serve two keys.
+- **A stale-but-labelled cell.** Impossible for `TableFull` (no slot) and wrong for an alias.
+- **A slot map for cross-block alias detection.** About 6 GB for a problem that only concerns two attacker keys.
+- **Refusing the block** (the previous behaviour): it is exactly the availability loss this ADR removes.
+
+**Status:** implemented for #54 (Tier 2).

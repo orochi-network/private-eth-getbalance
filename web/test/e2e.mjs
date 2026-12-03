@@ -7,6 +7,12 @@
 //     ./target/release/risepir-rpc mock --web web &
 //     node web/test/e2e.mjs http://127.0.0.1:8645
 //
+// Add `--answer-timing-header` to the server and set EXPECT_TIMING_HEADER=1
+// to require that /answer's `x-risepir-answer-compute-ns` reaches the client
+// as `serverComputeNs`; EXPECT_TIMING_HEADER=0 (server without the flag)
+// requires it to be null. Unset, either is accepted (the header is off by
+// default).
+//
 // The Rust-side tests in crates/risepir-wasm/tests/abi.rs already pin the
 // protocol invariants natively. What only this can check is the part that
 // is specific to actually being in a wasm host:
@@ -260,6 +266,37 @@ check(
   `setupResumed=${session.traffic.setupResumed}`,
 );
 
+// ── 3b. the quarantine list (ADR-0056) ────────────────────────────────
+//
+// A quarantined key is one the server could not place or tell apart; the
+// list is public and fetched at init. The mock never quarantines, so it must
+// be empty — but the wire format, the header, the same-origin fetch and the
+// wasm-side bounds are all exercised here.
+{
+  check("the session fetched the quarantine list at init (empty on the mock)", session.quarantineCount === 0, `count=${session.quarantineCount}`);
+  const q = await fetch(`${base}/quarantine`);
+  const body = new Uint8Array(await q.arrayBuffer());
+  check("GET /quarantine is 200 application/octet-stream", q.status === 200 && (q.headers.get("content-type") ?? "").startsWith("application/octet-stream"), `${q.status} ${q.headers.get("content-type")}`);
+  check("GET /quarantine on the mock is count 0 (4 zero bytes)", body.length === 4 && body.every((b) => b === 0), `[${Array.from(body).join(",")}]`);
+  check("x-risepir-quarantine is 0 on /quarantine", q.headers.get("x-risepir-quarantine") === "0", String(q.headers.get("x-risepir-quarantine")));
+  const h = await fetch(`${base}/head`);
+  check("x-risepir-quarantine is 0 on /head", h.headers.get("x-risepir-quarantine") === "0", String(h.headers.get("x-risepir-quarantine")));
+
+  // The wasm module bounds what it is handed: a count above the cap, and a
+  // length that does not match the count, are refused (previous list kept).
+  const e = session.exports;
+  const put = (bytes) => {
+    e.risepir_in_reserve(bytes.length);
+    new Uint8Array(e.memory.buffer, e.risepir_in_ptr(), bytes.length).set(bytes);
+    return bytes.length;
+  };
+  const le32 = (n) => new Uint8Array(new Uint32Array([n]).buffer);
+  check("wasm refuses a quarantine count above the cap", e.risepir_quarantine_set(put(le32(1025))) < 0n);
+  check("wasm refuses a quarantine body whose length lies", e.risepir_quarantine_set(put(le32(3))) < 0n);
+  check("a refused body keeps the held list", session.quarantineCount === 0);
+  check("a well-formed empty list is accepted", e.risepir_quarantine_set(put(le32(0))) === 0n);
+}
+
 // ── 4. a real lookup ──────────────────────────────────────────────────
 
 const recent = await session.recent();
@@ -292,6 +329,31 @@ check(
   session.traffic.queryBytes > 1000,
   `${session.traffic.queryBytes} bytes of LWE ciphertext`,
 );
+// ADR-0039 §2: /answer's compute-time header, surfaced for the page's wire
+// panel. It is untrusted input, so it is either null or a positive safe
+// integer — never NaN, a string, or a negative. Opt-in strictness: against
+// a server started with --answer-timing-header it must be present.
+check(
+  "serverComputeNs is null or a positive safe integer",
+  result.serverComputeNs === null ||
+    (Number.isSafeInteger(result.serverComputeNs) && result.serverComputeNs > 0),
+  `serverComputeNs=${result.serverComputeNs}`,
+);
+if (process.env.EXPECT_TIMING_HEADER === "1") {
+  check(
+    "EXPECT_TIMING_HEADER=1: the server sent the header, so serverComputeNs is a positive safe integer",
+    Number.isSafeInteger(result.serverComputeNs) && result.serverComputeNs > 0,
+    `serverComputeNs=${result.serverComputeNs}`,
+  );
+} else if (process.env.EXPECT_TIMING_HEADER === "0") {
+  check(
+    "EXPECT_TIMING_HEADER=0: no header was sent, so serverComputeNs is null",
+    result.serverComputeNs === null,
+    `serverComputeNs=${result.serverComputeNs}`,
+  );
+} else {
+  console.log(`        serverComputeNs=${result.serverComputeNs}`);
+}
 console.log(
   `        ${target} = ${result.balanceWei} wei (${formatEth(result.balanceWei ?? 0n)} ETH) ` +
     `at block ${result.atBlock}`,

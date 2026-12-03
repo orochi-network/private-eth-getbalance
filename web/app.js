@@ -342,10 +342,16 @@ async function refreshState() {
   if (!session) return;
   let head = null;
   let reachable = true;
+  // An integrity halt (ADR-0054) answers `503 halted: <kind> at block <n>`
+  // on every data route: the server is up but has deliberately stopped
+  // answering, which is not the same as unreachable.
+  let halted = null;
   try {
     head = await session.head();
-  } catch {
+  } catch (e) {
     reachable = false;
+    const m = /: 503 (halted: [^\n]{0,120})/.exec(String(e?.message ?? ""));
+    if (m) halted = m[1];
   }
 
   if (head !== null) {
@@ -359,7 +365,8 @@ async function refreshState() {
   // generous margin before calling it stalled rather than crying wolf.
   const stalled = reachable && stalledFor > 15 * 60;
 
-  if (!reachable) setLivePill("err", "server unreachable");
+  if (halted) setLivePill("err", "server halted");
+  else if (!reachable) setLivePill("err", "server unreachable");
   else if (stalled) setLivePill("warn", `stalled at block ${head.toLocaleString("en-US")}`);
   else setLivePill("ok", `following · block ${head.toLocaleString("en-US")}`);
 
@@ -374,7 +381,7 @@ async function refreshState() {
     ),
     row(
       "Server head",
-      head === null ? "unreachable" : `block ${head.toLocaleString("en-US")}`,
+      head === null ? (halted ? "halted" : "unreachable") : `block ${head.toLocaleString("en-US")}`,
       reachable ? "" : "error",
     ),
     row("Hint pinned at", `block ${session.pinnedBlock.toLocaleString("en-US")}`),
@@ -385,7 +392,16 @@ async function refreshState() {
     row("Block meaning", "latest finalized — about 13 minutes behind a block explorer"),
   );
 
-  if (!reachable) {
+  if (halted) {
+    rows.append(
+      row(
+        "Status",
+        `the server stopped answering after an integrity check failed (${halted}). It will not return ` +
+          "balances until its operator re-bootstraps it.",
+        "error",
+      ),
+    );
+  } else if (!reachable) {
     rows.append(row("Status", "the PIR server is not responding; answers below may be stale", "error"));
   } else if (stalled) {
     // Stalled is a caution, not a failure — the server may simply be
@@ -710,6 +726,19 @@ async function lookup(event) {
         ),
       );
       break;
+    case STATUS.QUARANTINED:
+      // ADR-0056: the server set this account aside. The read decoded to
+      // *something* (0, another account's balance, a bad checksum) but none
+      // of those is this account's balance, so none is shown.
+      nodes.push(
+        errorBlock(
+          "This account's balance is unavailable. ",
+          "The server could not place this account in its filter, or could not tell it apart from " +
+            "another account, so it has set it aside and publishes that fact. A private read of it " +
+            "would be meaningless, so this page will not show 0 or any other number for it.",
+        ),
+      );
+      break;
     case STATUS.DECODE_FAILED:
       nodes.push(
         errorBlock(
@@ -724,7 +753,7 @@ async function lookup(event) {
   }
 
   showResult(nodes);
-  updateWirePanel(elapsed, result.atBlock);
+  updateWirePanel(elapsed, result.atBlock, result.serverComputeNs);
   renderBlockStrip();
   refreshState();
 }
@@ -807,7 +836,7 @@ function renderBlockStrip() {
 
 // ── the "what the server saw" panel ─────────────────────────────────
 
-function updateWirePanel(elapsedMs, atBlock) {
+function updateWirePanel(elapsedMs, atBlock, serverComputeNs = null) {
   // Presentation only: after the first completed lookup the panel stops
   // describing what it *will* show and starts reporting what it *did*.
   $("wire-heading").textContent = "What the server saw";
@@ -843,6 +872,16 @@ function updateWirePanel(elapsedMs, atBlock) {
     ),
     row("Round trip", `${elapsedMs.toFixed(0)} ms`),
   );
+  // Only when the server sent `x-risepir-answer-compute-ns` (ADR-0039 §2);
+  // otherwise the panel is exactly what it was, with no placeholder.
+  if (serverComputeNs !== null) {
+    rows.append(
+      row(
+        "Server compute",
+        `${(serverComputeNs / 1e6).toFixed(0)} ms — the rest of the round trip is the network and this browser`,
+      ),
+    );
+  }
   $("wire").classList.remove("hidden");
 }
 
