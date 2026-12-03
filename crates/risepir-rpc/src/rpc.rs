@@ -120,11 +120,30 @@ impl From<RpcError> for JsonRpcError {
                 -32000,
                 "value decode failed (checksum mismatch); refusing to return a possibly-corrupted balance",
             ),
+            // ADR-0064: the response failed the noise-margin self-check —
+            // corrupted, tampered, or decoded against a wrong hint. Never a
+            // result: before the check this read as a silent `0x0`.
+            RpcError::IntegrityFailed => Self::new(
+                -32000,
+                "response failed the integrity self-check (possible corruption or tampering); \
+                 refusing to answer. If this persists, restart the client to fetch a fresh hint.",
+            ),
             RpcError::Stalled => Self::new(
                 -32000,
                 "client fell out of the server's retained delta window; an automatic re-bootstrap \
                  was attempted and did not resolve it either (the server is advancing faster than \
                  a fresh bootstrap can catch up); restarting this client is required",
+            ),
+            // ADR-0056: the server published this key in its quarantine list
+            // (unplaceable, or an identity alias of another account). Its
+            // PIR read is not a balance — never 0x0, never another account's
+            // number.
+            RpcError::Quarantined => Self::new(
+                -32000,
+                "balance unavailable: the server has quarantined this account (it could not be \
+                 placed or told apart from another account in the filter, so a private read of it \
+                 is meaningless — 0x0 or another account's balance would be a wrong answer, and \
+                 this endpoint never returns one)",
             ),
             RpcError::NotInTrackedSet => Self::new(
                 -32000,
@@ -132,6 +151,27 @@ impl From<RpcError> for JsonRpcError {
                  accounts whose balance changed since bootstrap are served — 0x0 would be a guess, \
                  and this endpoint never guesses)",
             ),
+            // ADR-0054: the PIR server has raised an integrity halt and
+            // answers `503 halted: <kind> at block <n>` on every data
+            // route (`/head` is the first one a lookup calls). Say so
+            // plainly rather than as an opaque "internal error".
+            RpcError::Pir(risepir_http::ClientError::Status { status: 503, body })
+                if body.starts_with("halted:") =>
+            {
+                let what: String = body["halted:".len()..]
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect();
+                Self::new(
+                    -32000,
+                    format!(
+                        "server halted:{what} — the deployment's integrity check failed, so it has \
+                         stopped answering until its operator re-bootstraps it; refusing to return a \
+                         balance that may be wrong"
+                    ),
+                )
+            }
             other => Self::internal(other),
         }
     }
