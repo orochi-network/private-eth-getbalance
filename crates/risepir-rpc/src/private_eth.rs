@@ -336,7 +336,14 @@ impl PrivateEth {
             value_codec,
             chain_id,
             proxy_upstream,
-            proxy_http: reqwest::Client::new(),
+            proxy_http: reqwest::Client::builder()
+                // A 307/308 would re-POST the wallet's body to a host the
+                // operator never chose (ADR-0067).
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("build the proxy HTTP client"),
         }
     }
 
@@ -429,11 +436,14 @@ impl PrivateEth {
     /// [`RpcError::Stalled`] if the retry (see above) also hits a range
     /// that has aged out of the server's retention window.
     /// [`RpcError::DecodeFailed`] on [`Lookup::DecodeFailed`] — never
-    /// returned as a balance.
+    /// returned as a balance. [`RpcError::Quarantined`] if the server has
+    /// quarantined this account (ADR-0056) — checked after decoding, for
+    /// **every** outcome below, because a quarantined key's read is
+    /// meaningless whichever it is.
     ///
     /// # Return value
     ///
-    /// [`Lookup::Found(b)`](Lookup::Found) → `Ok(b)`.
+    /// [`Lookup::Found(b)`](Lookup::Found) → `Ok(b)` (unless quarantined).
     /// [`Lookup::NotFound`] → `Ok(0)` — correct only because this
     /// deployment stores a *complete* nonzero-balance set (`docs/plan.md`
     /// ADR-0015: absence ⟺ zero, exactly); otherwise
@@ -660,6 +670,10 @@ impl PrivateEth {
             // guess, never panic on live input" even for a branch this
             // method's own logic should have already foreclosed.
             risepir_client::ClientError::ResponseBlockMismatch { .. } => RpcError::Stalled,
+            // ADR-0064: a corrupted/tampered response or a wrong hint. Its
+            // own variant, not `DecodeFailed` (a checksum mismatch) and not
+            // the generic `Client` (an `internal error` in JSON-RPC).
+            risepir_client::ClientError::NoiseMarginExceeded { .. } => RpcError::IntegrityFailed,
             other => RpcError::from(other),
         })?;
 
@@ -669,6 +683,15 @@ impl PrivateEth {
             s.found = matches!(lookup, Lookup::Found(_));
         }
 
+        // ADR-0056: checked after decoding and for EVERY outcome. A
+        // quarantined key's read is `NotFound` (`0x0` in complete mode),
+        // *another account's balance* (an identity alias), or a failed
+        // checksum — none of them a balance. The list is current as of the
+        // `/answer` response above (`PirHttpClient` refreshes it when that
+        // response's `x-risepir-quarantine` count changed).
+        if self.pir.is_quarantined(key) {
+            return Err(RpcError::Quarantined);
+        }
         match lookup {
             Lookup::Found(balance) => Ok(balance),
             Lookup::NotFound if session.strict_not_found => Err(RpcError::NotInTrackedSet),
@@ -751,6 +774,8 @@ impl PrivateEth {
     /// [`RpcError::Stalled`] if the server reports the range as outside
     /// its retention window (`PirHttpClient::sync` returning `Ok(None)`)
     /// — never treated as "nothing to do".
+    /// [`RpcError::Stalled`] also if the pending delta would pass its cell cap
+    /// (`ClientError::DeltaCells`): re-bootstrap, as for an aged-out range.
     /// [`RpcError::Client`] if [`RisePirClient::ingest_delta`] itself
     /// rejects the delta (should not happen given the strict
     /// `pending_head`-gated call pattern above, but not assumed away).
@@ -789,7 +814,15 @@ impl PrivateEth {
                 // `BalanceTimings`' docs.
                 let cells_in_delta = sink.as_ref().map_or(0, |_| delta_cells(&delta));
                 let t_ingest = Instant::now();
-                session.client.ingest_delta(&delta)?;
+                // A pending delta past its cell cap (ADR-0062) has the same
+                // only-sound-recovery as a range the ring no longer holds:
+                // re-bootstrap from a fresh `/setup`.
+                match session.client.ingest_delta(&delta) {
+                    Err(risepir_client::ClientError::DeltaCells { .. }) => {
+                        return Err(RpcError::Stalled)
+                    }
+                    other => other?,
+                }
                 let ingest = t_ingest.elapsed();
                 session.pending_head = new_head;
                 if let Some(s) = sink {

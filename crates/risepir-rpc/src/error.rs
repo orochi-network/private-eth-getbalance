@@ -25,6 +25,14 @@ pub enum RpcError {
     /// reported as `0x0` or any other number; ADR-0009's whole point is
     /// that this must be a loud error, not a silently wrong balance.
     DecodeFailed,
+    /// [`risepir_client::ClientError::NoiseMarginExceeded`]: the response
+    /// failed the noise-margin self-check (ADR-0064) — it was corrupted or
+    /// tampered with, or decoded against a wrong hint (a poisoned cache, a
+    /// mismatched lineage). Before the check such a read fell through the
+    /// fingerprint scan as `NotFound`, i.e. `0x0` in complete mode. Never a
+    /// result. A fresh hint (restarting the client) is the remedy if it
+    /// persists.
+    IntegrityFailed,
     /// The queried account is not in this deployment's *partial* tracked
     /// set (a `--partial` bootstrap with no complete snapshot). Absence
     /// only means "zero" for a complete nonzero set (ADR-0015); in a
@@ -48,6 +56,13 @@ pub enum RpcError {
     /// catch up. Only restarting the client process (or the server
     /// settling down) can resolve it — never a bare retry.
     Stalled,
+    /// The server has **quarantined** this account (ADR-0056, #54 tier 2):
+    /// it could not place the key in the filter or tell it apart from
+    /// another, so its PIR read is meaningless — `NotFound` (`0x0` in
+    /// complete mode), *another account's balance* for an identity alias, or
+    /// a failed checksum. Raised after decoding, for every outcome; never
+    /// converted into a balance.
+    Quarantined,
 }
 
 impl fmt::Display for RpcError {
@@ -56,9 +71,14 @@ impl fmt::Display for RpcError {
             Self::Pir(e) => write!(f, "PIR transport error: {e}"),
             Self::Client(e) => write!(f, "PIR client error: {e}"),
             Self::DecodeFailed => write!(f, "value decode failed (checksum mismatch)"),
+            Self::IntegrityFailed => write!(f, "response failed the integrity self-check"),
             Self::NotInTrackedSet => {
                 write!(f, "account is not in this partial deployment's tracked set")
             }
+            Self::Quarantined => write!(
+                f,
+                "balance unavailable: the server has quarantined this account"
+            ),
             Self::Stalled => write!(
                 f,
                 "client fell out of the server's delta retention window; an automatic re-bootstrap-and-retry did not resolve it either; restart the client"
@@ -72,7 +92,11 @@ impl std::error::Error for RpcError {
         match self {
             Self::Pir(e) => Some(e),
             Self::Client(e) => Some(e),
-            Self::DecodeFailed | Self::NotInTrackedSet | Self::Stalled => None,
+            Self::DecodeFailed
+            | Self::IntegrityFailed
+            | Self::NotInTrackedSet
+            | Self::Stalled
+            | Self::Quarantined => None,
         }
     }
 }

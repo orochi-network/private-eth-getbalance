@@ -66,18 +66,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The fuzz crate is its own workspace (own target dir and lockfile),
+          # so it needs its own cache entry.
+          workspaces: |
+            .
+            fuzz
       # First check in the job: it is the cheapest one here and needs no
       # compilation, so a formatting slip fails in seconds instead of after
       # clippy and the test suite. `rustfmt.toml` holds the settings.
       - name: rustfmt (check only)
         run: cargo fmt --all -- --check
       - name: clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: rustdoc (deny warnings)
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+      - name: fuzz targets still build
+        # PR CI never compiled `fuzz/` (only the nightly job did, and it is
+        # not a merge gate), so an API change under a target broke the
+        # fuzzers silently until the next night (#78). `cargo check` on
+        # stable is enough to catch that drift: it type-checks every target
+        # and the harnesses they share with `tests/fuzz_seeds.rs`. `--locked`
+        # also fails if `fuzz/Cargo.lock` has fallen out of step with the
+        # manifests, which `cargo fuzz` would otherwise paper over by
+        # rewriting it. Cheap, no nightly toolchain, no cargo-fuzz.
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
       - name: browser client compiles for its real target
         # The host-target build above already covers risepir-wasm's rlib;
         # this catches what only wasm32 can — above all the getrandom
@@ -85,7 +101,7 @@ jobs:
         # not a runtime hope).
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo check -p risepir-wasm --target wasm32-unknown-unknown
+          cargo check --locked -p risepir-wasm --target wasm32-unknown-unknown
 
   conformance:
     name: conformance (byte-exact vs ground truth)
@@ -93,8 +109,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-      - run: cargo run -p xtask --release -- conformance
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo run --locked -p xtask --release -- conformance
 
   browser:
     name: browser (wasm client + headless Chromium)
@@ -110,8 +126,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           # The gates use only Node's built-ins (fetch, WebSocket, wasm) —
           # there is no package.json in this repo, so no `cache:` input here
@@ -136,9 +152,9 @@ jobs:
       - name: rustup target add wasm32-unknown-unknown
         run: rustup target add wasm32-unknown-unknown
       - name: build the browser client's wasm (xtask web)
-        run: cargo run -p xtask --release -- web
+        run: cargo run --locked -p xtask --release -- web
       - name: build risepir-rpc
-        run: cargo build --release -p risepir-rpc
+        run: cargo build --locked --release -p risepir-rpc
       - name: start the mock server (network-free; no live feed needed)
         run: |
           ./target/release/risepir-rpc mock --web web > server.log 2>&1 &
@@ -195,7 +211,7 @@ jobs:
       # shares that one path instead of a second one inside a Docker
       # action's own image and $HOME — one fewer place for the two to
       # quietly drift apart.
-      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-deny
       - run: cargo deny check
