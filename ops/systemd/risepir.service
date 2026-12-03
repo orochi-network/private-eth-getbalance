@@ -40,6 +40,19 @@ KillMode=mixed
 
 Restart=on-failure
 RestartSec=10
+# Exit 78 = "refusing to start: a <state>.halted marker sits beside the state
+# file" (ADR-0054). Restarting cannot clear it — only a re-bootstrap can
+# (delete the state file; deploy.md §4) — so a restart loop would only spin
+# on the same refusal until systemd's start limit, burying the real log line.
+RestartPreventExitStatus=78
+
+# Optional: authenticate the state file, journal and quarantine sidecar with a
+# 32-byte key (ADR-0069, deploy.md "Authenticating the persisted state").
+# Generate it once, owner-only:  umask 077; head -c32 /dev/urandom | xxd -p -c64 > /etc/risepir/state.key
+# Run `risepir-rpc state-sign` on the existing state before the first keyed start.
+# Then uncomment the next line and add to ExecStart:
+#   --state-key-file ${CREDENTIALS_DIRECTORY}/state-key
+# LoadCredential=state-key:/etc/risepir/state.key
 
 # The server needs no privileges beyond its own files and outbound HTTPS.
 NoNewPrivileges=true

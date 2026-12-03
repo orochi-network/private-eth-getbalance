@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::node::ReconcileHealth;
+use crate::node::{ReconcileHealth, ZeroedTally};
 
 /// Answer-latency histogram bucket upper bounds, in seconds (Prometheus
 /// `le`, "less than or equal"), strictly ascending — the implicit `+Inf`
@@ -192,6 +192,10 @@ pub(crate) struct Counters {
     /// `(route, class)` → count, same closed-key-set reasoning as
     /// [`Self::requests`].
     pub request_errors: BTreeMap<(&'static str, &'static str), u64>,
+    /// `route` → requests refused `503` by admission control (#74,
+    /// ADR-0068): `/answer` queue full, `/setup` generation bound. Same
+    /// closed-key-set reasoning as [`Self::requests`].
+    pub overload_refusals: BTreeMap<&'static str, u64>,
     /// Wall-clock time inside `RisePirServer::answer(&queries)` only — see
     /// `crate::node`'s `answer` handler for exactly what is (and is not)
     /// under this clock, and why.
@@ -225,6 +229,11 @@ pub(crate) struct Counters {
     /// Cumulative `BlockDelta::encoded_len()` bytes across every applied
     /// block — B9's running total.
     pub block_delta_bytes_total: u64,
+    /// The `risepir_feed_zeroed_*` counters (ADR-0061): aggregate counts of
+    /// balances the feed zeroed by omission, never an address.
+    pub zeroed: ZeroedTally,
+    /// The `risepir_feed_zeroed_priority_queue_len` gauge.
+    pub zeroed_priority_len: u64,
 }
 
 impl Counters {
@@ -232,11 +241,14 @@ impl Counters {
         Self {
             requests: BTreeMap::new(),
             request_errors: BTreeMap::new(),
+            overload_refusals: BTreeMap::new(),
             answer_duration: Histogram::new(),
             store_operations: BTreeMap::new(),
             block_apply_seconds_total: 0.0,
             block_apply_total: 0,
             block_delta_bytes_total: 0,
+            zeroed: ZeroedTally::default(),
+            zeroed_priority_len: 0,
         }
     }
 }
@@ -288,10 +300,30 @@ pub(crate) struct Snapshot {
     /// How many times `GET /setup` has actually (re)encoded a bundle this
     /// process (`NodeState::setup_generation`, ADR-0028).
     pub setup_regenerations: u64,
+    /// Encoded `/setup` buffers alive right now: the cached one plus any a
+    /// slow reader still pins (`NodeState`'s `SetupBuf`, bounded by
+    /// `MAX_LIVE_SETUP_GENERATIONS`, #74).
+    pub setup_live_generations: u64,
+    /// `/answer` scans running right now.
+    pub answer_running: u64,
+    /// `/answer` requests waiting for a running slot.
+    pub answer_queued: u64,
+    /// `/sync` coalesce-and-encode jobs running right now.
+    pub sync_running: u64,
+    /// `route` → requests refused `503` by admission control.
+    pub overload_refusals: BTreeMap<&'static str, u64>,
     /// Cross-provider reconciliation health — the same fields `GET
     /// /healthz` already reports (ADR-0027), rendered here as proper
     /// Prometheus counters/gauges instead of `key=value` text lines.
     pub reconcile: ReconcileHealth,
+    /// Whether an integrity halt has been raised (`NodeState::halt`,
+    /// ADR-0054) — the data routes are answering `503`.
+    pub integrity_halted: bool,
+    /// Keys the server has quarantined (ADR-0056): unplaceable or
+    /// unidentifiable accounts clients refuse to answer for.
+    pub quarantined_keys: u64,
+    /// Follow-loop liveness and the `GET /healthz` verdict (ADR-0053).
+    pub follow: FollowSnapshot,
     /// Most recent state-save / journal outcome.
     pub save: SaveState,
     /// `(route, outcome)` request counts.
@@ -309,6 +341,28 @@ pub(crate) struct Snapshot {
     pub block_apply_total: u64,
     /// See [`Counters::block_delta_bytes_total`].
     pub block_delta_bytes_total: u64,
+    /// See [`Counters::zeroed`].
+    pub zeroed: ZeroedTally,
+    /// See [`Counters::zeroed_priority_len`].
+    pub zeroed_priority_len: u64,
+}
+
+/// The follow loop's liveness as `GET /metrics` reports it (ADR-0053) — a
+/// plain-value copy of `NodeState`'s atomics, plus the verdict `GET
+/// /healthz` would return right now, so an alert on `risepir_healthy == 0`
+/// and a probe on the status code can never disagree.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FollowSnapshot {
+    /// Whether this deployment runs a follow loop at all.
+    pub configured: bool,
+    /// Whether the loop has not been recorded as stopped.
+    pub alive: bool,
+    /// Unix seconds of the last applied block (`0` = none this process).
+    pub last_apply_unix: u64,
+    /// Unix seconds of the last successful `finalized` poll (`0` = none).
+    pub last_poll_unix: u64,
+    /// `true` iff `GET /healthz` would answer `200`.
+    pub healthy: bool,
 }
 
 /// Escapes a label value per the Prometheus text exposition format:
@@ -492,6 +546,57 @@ pub(crate) fn render(s: &Snapshot) -> String {
         &[],
         s.setup_regenerations,
     );
+    write_metric(
+        &mut out,
+        "risepir_setup_live_generations",
+        "Encoded GET /setup buffers alive right now: the cached one plus any a slow reader still pins. Bounded (#74, ADR-0068); at the bound a regeneration is refused 503.",
+        "gauge",
+        &[],
+        s.setup_live_generations,
+    );
+
+    // ── admission control (#74, ADR-0068) ────────────────────────────────
+    write_metric(
+        &mut out,
+        "risepir_answer_running",
+        "POST /answer scans running right now (at most 2).",
+        "gauge",
+        &[],
+        s.answer_running,
+    );
+    write_metric(
+        &mut out,
+        "risepir_answer_queued",
+        "POST /answer requests waiting for a running slot (at most 16; beyond that, 503).",
+        "gauge",
+        &[],
+        s.answer_queued,
+    );
+    write_metric(
+        &mut out,
+        "risepir_sync_running",
+        "GET /sync coalesce-and-encode jobs running right now (at most 2).",
+        "gauge",
+        &[],
+        s.sync_running,
+    );
+    let _ = writeln!(
+        out,
+        "# HELP risepir_overload_refusals_total Requests refused 503 by admission control, by route (#74): /answer queue full, /setup live-generation bound."
+    );
+    let _ = writeln!(out, "# TYPE risepir_overload_refusals_total counter");
+    // The two routes that can refuse are always present, at 0 until they do,
+    // so an alert or a dashboard sees a stable series set.
+    let mut overload = s.overload_refusals.clone();
+    overload.entry("answer").or_insert(0);
+    overload.entry("setup").or_insert(0);
+    for (route, count) in &overload {
+        let _ = writeln!(
+            out,
+            "risepir_overload_refusals_total{} {count}",
+            format_labels(&[("route", route)])
+        );
+    }
 
     // ── answer-latency histogram ─────────────────────────────────────────
     // Timed around RisePirServer::answer(&queries) only — never the lock
@@ -553,6 +658,48 @@ pub(crate) fn render(s: &Snapshot) -> String {
         "counter",
         &[],
         s.block_delta_bytes_total,
+    );
+
+    // ── feed balances zeroed by omission (ADR-0061) ──────────────────────
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_by_absence_total",
+        "Balances in applied blocks that the feed set to 0 only because the trace listed the account in pre and omitted it from post (ADR-0061). The measured frequency of the rule.",
+        "counter",
+        &[],
+        s.zeroed.seen,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_confirmed_total",
+        "Of those, confirmed by the independent reference, before the apply or later from the priority queue.",
+        "counter",
+        &[],
+        s.zeroed.confirmed,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_contradicted_total",
+        "Times the reference contradicted a zero-by-absence and the block was held back unapplied (per attempt).",
+        "counter",
+        &[],
+        s.zeroed.contradicted,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_unconfirmed_total",
+        "Zeros-by-absence applied without a confirmation (reference unavailable, too far behind, or past the per-block cap) and queued for the next checkpoint.",
+        "counter",
+        &[],
+        s.zeroed.unconfirmed,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_priority_queue_len",
+        "Unconfirmed zeros-by-absence still waiting for a checkpoint to confirm them (bounded, ADR-0061).",
+        "gauge",
+        &[],
+        s.zeroed_priority_len,
     );
 
     // ── requests / errors ─────────────────────────────────────────────────
@@ -705,6 +852,65 @@ pub(crate) fn render(s: &Snapshot) -> String {
         &[],
         u8::from(s.reconcile.halted),
     );
+    write_metric(
+        &mut out,
+        "risepir_integrity_halted",
+        "Whether an integrity halt (reconcile mismatch, corrupt stored value, follow-task panic, ...) has stopped this deployment answering: the data routes return 503 until it is re-bootstrapped (ADR-0054).",
+        "gauge",
+        &[],
+        u8::from(s.integrity_halted),
+    );
+
+    write_metric(
+        &mut out,
+        "risepir_quarantined_keys",
+        "Accounts the server could not place in the filter or tell apart from another (a full table, an identity alias) and quarantined (ADR-0056); GET /quarantine lists them and clients refuse to answer for them. Non-zero is an attack or capacity signal; the cap is 1024, past which following stops.",
+        "gauge",
+        &[],
+        s.quarantined_keys,
+    );
+
+    // ── follow-loop liveness / health verdict (ADR-0053) ─────────────────
+    write_metric(
+        &mut out,
+        "risepir_follow_configured",
+        "Whether this deployment runs a follow loop at all (0 for mock/demo, where the follow gauges below carry no information).",
+        "gauge",
+        &[],
+        u8::from(s.follow.configured),
+    );
+    write_metric(
+        &mut out,
+        "risepir_follow_alive",
+        "Whether the follow loop has not stopped or panicked (0 = it ended; see GET /healthz follow_exit_kind/follow_exit_reason).",
+        "gauge",
+        &[],
+        u8::from(s.follow.alive),
+    );
+    write_metric(
+        &mut out,
+        "risepir_follow_last_apply_unix",
+        "Unix time of the last block the follow loop applied (0 = none yet this process).",
+        "gauge",
+        &[],
+        s.follow.last_apply_unix,
+    );
+    write_metric(
+        &mut out,
+        "risepir_follow_last_poll_unix",
+        "Unix time of the last successful finalized poll (0 = none yet this process).",
+        "gauge",
+        &[],
+        s.follow.last_poll_unix,
+    );
+    write_metric(
+        &mut out,
+        "risepir_healthy",
+        "1 if GET /healthz would return 200, 0 if it would return 503.",
+        "gauge",
+        &[],
+        u8::from(s.follow.healthy),
+    );
 
     out
 }
@@ -736,7 +942,15 @@ mod tests {
             process_rss_bytes: 0,
             setup_bytes: 4096,
             setup_regenerations: 2,
+            setup_live_generations: 1,
+            answer_running: 0,
+            answer_queued: 0,
+            sync_running: 0,
+            overload_refusals: BTreeMap::new(),
             reconcile: empty_reconcile(),
+            integrity_halted: false,
+            quarantined_keys: 0,
+            follow: FollowSnapshot::default(),
             save: empty_save(),
             requests: BTreeMap::new(),
             request_errors: BTreeMap::new(),
@@ -745,7 +959,32 @@ mod tests {
             block_apply_seconds_total: 0.0,
             block_apply_total: 0,
             block_delta_bytes_total: 0,
+            zeroed: ZeroedTally::default(),
+            zeroed_priority_len: 0,
         }
+    }
+
+    // ── admission control (#74) ──────────────────────────────────────────
+
+    #[test]
+    fn admission_series_render_with_both_refusing_routes_at_zero() {
+        let mut snap = base_snapshot();
+        snap.answer_running = 2;
+        snap.answer_queued = 5;
+        snap.sync_running = 1;
+        snap.setup_live_generations = 3;
+        let text = render(&snap);
+        assert!(text.contains("risepir_answer_running 2\n"));
+        assert!(text.contains("risepir_answer_queued 5\n"));
+        assert!(text.contains("risepir_sync_running 1\n"));
+        assert!(text.contains("risepir_setup_live_generations 3\n"));
+        assert!(text.contains("risepir_overload_refusals_total{route=\"answer\"} 0\n"));
+        assert!(text.contains("risepir_overload_refusals_total{route=\"setup\"} 0\n"));
+
+        snap.overload_refusals.insert("answer", 7);
+        let text = render(&snap);
+        assert!(text.contains("risepir_overload_refusals_total{route=\"answer\"} 7\n"));
+        assert!(text.contains("risepir_overload_refusals_total{route=\"setup\"} 0\n"));
     }
 
     // ── escaping ─────────────────────────────────────────────────────────
@@ -914,6 +1153,56 @@ mod tests {
         // default) — an absent field would read as "healthy"/unmonitored
         // rather than honestly "unavailable here".
         assert!(text.contains("risepir_process_rss_bytes 0"));
+    }
+
+    /// ADR-0061: the zero-by-absence counters render with the values given
+    /// and (always) when zero, so an absent series is never mistaken for "not
+    /// measured".
+    #[test]
+    fn render_includes_the_zeroed_by_absence_series() {
+        let text = render(&base_snapshot());
+        assert!(text.contains("risepir_feed_zeroed_by_absence_total 0\n"));
+        assert!(text.contains("risepir_feed_zeroed_priority_queue_len 0\n"));
+        let mut snap = base_snapshot();
+        snap.zeroed = ZeroedTally {
+            seen: 7,
+            confirmed: 4,
+            contradicted: 2,
+            unconfirmed: 3,
+        };
+        snap.zeroed_priority_len = 5;
+        let text = render(&snap);
+        assert!(text.contains("risepir_feed_zeroed_by_absence_total 7\n"));
+        assert!(text.contains("risepir_feed_zeroed_confirmed_total 4\n"));
+        assert!(text.contains("risepir_feed_zeroed_contradicted_total 2\n"));
+        assert!(text.contains("risepir_feed_zeroed_unconfirmed_total 3\n"));
+        assert!(text.contains("risepir_feed_zeroed_priority_queue_len 5\n"));
+    }
+
+    /// ADR-0053's follow-loop gauges, including `risepir_healthy` (1/0 =
+    /// what `GET /healthz` says), render with the values they were given.
+    #[test]
+    fn render_includes_follow_liveness_and_health_gauges() {
+        let mut snap = base_snapshot();
+        snap.follow = FollowSnapshot {
+            configured: true,
+            alive: true,
+            last_apply_unix: 1_700_000_123,
+            last_poll_unix: 1_700_000_456,
+            healthy: true,
+        };
+        let text = render(&snap);
+        assert!(text.contains("risepir_follow_configured 1\n"));
+        assert!(text.contains("risepir_follow_alive 1\n"));
+        assert!(text.contains("risepir_follow_last_apply_unix 1700000123\n"));
+        assert!(text.contains("risepir_follow_last_poll_unix 1700000456\n"));
+        assert!(text.contains("risepir_healthy 1\n"));
+
+        snap.follow.alive = false;
+        snap.follow.healthy = false;
+        let text = render(&snap);
+        assert!(text.contains("risepir_follow_alive 0\n"));
+        assert!(text.contains("risepir_healthy 0\n"));
     }
 
     #[test]

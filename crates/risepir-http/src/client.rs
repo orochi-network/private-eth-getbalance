@@ -24,16 +24,17 @@
 //! (`risepir-client`) regardless of whether it is driven in-process or
 //! over a real socket.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ikpir_common::backend::simple::{SimpleQuery, SimpleResponse};
 use ikpir_common::SimplePirBackend;
-use risepir_proto::{codec, BlockDelta};
+use risepir_proto::{codec, AddressHash, BlockDelta, QUARANTINE_CAP};
 use risepir_server::SetupBundle;
 
 use crate::measure::{NetCall, NetSink, NetStats};
-use crate::wire::{self, WireError};
+use crate::wire::{self, ClientPolicy, WireError};
 
 // ─── transport guardrails ────────────────────────────────────────────────
 //
@@ -61,21 +62,29 @@ const READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `/head` (8 bytes) and `/mode` (1 byte).
 const MAX_TINY_BODY_BYTES: usize = 64;
-/// `/answer`: a response bundle is `arity × reshape_row_width × 4` bytes
-/// plus framing — well under a MB at every measured geometry.
-const MAX_ANSWER_BODY_BYTES: usize = 64 << 20; // 64 MiB
-/// `/sync`: a coalesced delta over the server's whole retention window is
-/// a few MB at mainnet change rates (deltas telescope, ADR-0005).
-const MAX_SYNC_BODY_BYTES: usize = 1 << 30; // 1 GiB
-/// `/setup`: the one legitimately huge response — the full per-segment
-/// hint set computes to 553.82 MB at the complete mainnet set's deployed
-/// `(arity 2, bucket_size 4)` geometry (ADR-0034; was 830.73 MB at the
-/// `(arity 3, bucket_size 4)` geometry measured 2026-07-26, `docs/numbers.md`
-/// §4c), so the cap only excludes the absurd.
-const MAX_SETUP_BODY_BYTES: usize = 8 << 30; // 8 GiB
+// `/answer`: a response bundle has an exact, computable length once the
+// bundle's geometry is known (`wire::response_bundle_len`), so its cap is that
+// length, per call, not a constant.
+/// `/sync`: [`risepir_proto::MAX_SYNC_BODY_BYTES`], derived from the pending
+/// delta's own cell cap (`risepir_proto::MAX_PENDING_DELTA_CELLS`, ADR-0062):
+/// a body that could not decode to a delta the client would accept is never
+/// buffered. Replaces the former 1 GiB (about 13x too generous).
+const MAX_SYNC_BODY_BYTES: usize = risepir_proto::MAX_SYNC_BODY_BYTES;
+// `/setup`: the one legitimately huge response — the full per-segment hint
+// set computes to 553.82 MB at the complete mainnet set's deployed
+// `(arity 2, bucket_size 4)` geometry (ADR-0034; was 830.73 MB at the
+// `(arity 3, bucket_size 4)` geometry measured 2026-07-26, `docs/numbers.md`
+// §4c). Its cap is the client policy's own resource ceiling (the hints are at
+// most the whole hint-plus-`A` footprint the policy allows, ADR-0062), not a
+// separate constant: `setup_body_cap` below, so the stream is cut at the
+// largest body the policy could ever accept.
 /// `/recent`: `count:u32-le ‖ count × 20 bytes`, capped server-side at
 /// `node::RECENT_CAPACITY` (128) — a few KiB even with generous slack.
 const MAX_RECENT_BODY_BYTES: usize = 1 << 16; // 64 KiB
+/// `/quarantine`: `count:u32-le ‖ count × 32 bytes`, `count ≤ QUARANTINE_CAP`
+/// — the exact upper bound, so a hostile server cannot make this client
+/// buffer or allocate more than that.
+const MAX_QUARANTINE_BODY_BYTES: usize = 4 + 32 * QUARANTINE_CAP;
 /// Error bodies are diagnostic text; anything longer is noise.
 const MAX_ERROR_BODY_BYTES: usize = 64 << 10; // 64 KiB
 
@@ -90,6 +99,11 @@ const HDR_ANSWER_COMPUTE_NS: &str = "x-risepir-answer-compute-ns";
 /// in the whole `/answer` handler (lock acquisition, wire decode, the
 /// answer, wire encode). Same optionality as [`HDR_ANSWER_COMPUTE_NS`].
 const HDR_ANSWER_HANDLER_NS: &str = "x-risepir-answer-handler-ns";
+
+/// `/setup` body cap for `policy`, as a `usize` (saturating on a 32-bit host).
+fn setup_body_cap(policy: &ClientPolicy) -> usize {
+    usize::try_from(policy.max_setup_body_bytes()).unwrap_or(usize::MAX)
+}
 
 /// Errors from every [`PirHttpClient`] call.
 ///
@@ -206,6 +220,21 @@ pub struct PirHttpClient {
     /// means every method below is byte-for-byte the uninstrumented
     /// path, with no clock read and no lock.
     sink: Option<Arc<NetSink>>,
+    /// The server's quarantine list as of the last response that carried
+    /// `x-risepir-quarantine` (ADR-0056). See [`Self::is_quarantined`].
+    quarantine: Mutex<QuarantineCache>,
+    /// What this client accepts in a `/setup` bundle (ADR-0062). Always
+    /// [`ClientPolicy::deployed`] unless a test deliberately widens it with
+    /// [`Self::with_policy`].
+    policy: ClientPolicy,
+}
+
+/// The cached quarantine list and the count it corresponds to.
+#[derive(Default)]
+struct QuarantineCache {
+    /// Length of the list last fetched.
+    count: usize,
+    keys: HashSet<AddressHash>,
 }
 
 /// One measured round trip: the body (absent only for an allowed `409`)
@@ -256,7 +285,108 @@ impl PirHttpClient {
             base,
             http,
             sink: None,
+            quarantine: Mutex::new(QuarantineCache::default()),
+            policy: ClientPolicy::deployed(),
         }
+    }
+
+    /// Whether the server has quarantined `key` (ADR-0056): a key it could
+    /// not place in the filter or tell apart from another. For such a key a
+    /// PIR read is meaningless — `NotFound` (`0x0` in complete mode), another
+    /// account's balance, or a failed checksum — so a caller must check this
+    /// **after** decoding and return an error whatever the decode said.
+    ///
+    /// The list is refreshed from `GET /quarantine` by every
+    /// [`Self::setup`] / [`Self::head`] / [`Self::sync`] / [`Self::answer`]
+    /// whose response's `x-risepir-quarantine` count differs from the cached
+    /// one, *before* that call returns — so after a successful call this
+    /// answer is current as of that response. A server that predates the
+    /// header never sends it and is treated as having no quarantine.
+    pub fn is_quarantined(&self, key: &AddressHash) -> bool {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
+            .contains(key)
+    }
+
+    /// How many keys the cached quarantine list holds.
+    pub fn quarantine_len(&self) -> usize {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count
+    }
+
+    /// `GET /quarantine`: the server's quarantine list, insertion-ordered.
+    /// Bounded before anything is allocated: the body may not exceed
+    /// `4 + 32·`[`QUARANTINE_CAP`] bytes, its count may not exceed
+    /// [`QUARANTINE_CAP`], and its length must be exactly `4 + 32·count`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Network`] / [`ClientError::Status`] (including the
+    /// `503` of a halted server) / [`ClientError::Wire`] for a malformed or
+    /// oversized body.
+    pub async fn quarantine(&self) -> Result<Vec<AddressHash>, ClientError> {
+        let resp = self
+            .http
+            .get(format!("{}/quarantine", self.base))
+            .send()
+            .await?;
+        let bytes = ok_body(resp, MAX_QUARANTINE_BODY_BYTES).await?;
+        risepir_proto::decode_quarantine(&bytes).map_err(|e| ClientError::Wire(e.to_string()))
+    }
+
+    /// Reads `x-risepir-quarantine` off a response and, when it differs from
+    /// the cached count, refreshes the cache from `GET /quarantine`
+    /// (ADR-0056). Absent = an older server with no quarantine: nothing to do.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Wire`] for a malformed header, a count above
+    /// [`QUARANTINE_CAP`], or a server that advertises more keys than it
+    /// then serves; the fetch's own errors otherwise. Never swallowed: a
+    /// client that cannot learn the quarantine must not answer.
+    async fn observe_quarantine(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<(), ClientError> {
+        let Some(raw) = headers.get(wire::HEADER_QUARANTINE) else {
+            return Ok(());
+        };
+        let advertised: usize = raw
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| {
+                ClientError::Wire(format!(
+                    "{} header was {:?} (expected a decimal count)",
+                    wire::HEADER_QUARANTINE,
+                    String::from_utf8_lossy(raw.as_bytes())
+                ))
+            })?;
+        if advertised > QUARANTINE_CAP {
+            return Err(ClientError::Wire(format!(
+                "{} header advertised {advertised} keys, above the cap of {QUARANTINE_CAP}",
+                wire::HEADER_QUARANTINE
+            )));
+        }
+        let cached = self.quarantine_len();
+        if advertised == cached {
+            return Ok(());
+        }
+        let keys = self.quarantine().await?;
+        if keys.len() < advertised {
+            return Err(ClientError::Wire(format!(
+                "server advertised {advertised} quarantined keys but served {}",
+                keys.len()
+            )));
+        }
+        let mut cache = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
+        cache.count = keys.len();
+        cache.keys = keys.into_iter().collect();
+        Ok(())
     }
 
     /// Attach a [`NetSink`], so every subsequent call records its wire
@@ -264,6 +394,22 @@ impl PirHttpClient {
     #[must_use]
     pub fn with_net_sink(mut self, sink: Arc<NetSink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// Replace the [`ClientPolicy`] applied to `/setup` (default:
+    /// [`ClientPolicy::deployed`]).
+    ///
+    /// **For tests only.** No binary calls this and nothing — no flag, feature
+    /// or environment variable — reaches it: weakening what a production
+    /// client accepts means editing code and amending ADR-0062. It exists
+    /// because a few tests must cross the client with a deliberately
+    /// non-deployed geometry (8-bit fingerprints, so that an identity alias is
+    /// found by a few thousand hashes instead of the 2^44.5 the deployed 32+32
+    /// bits cost — ADR-0056), which the deployed policy rightly refuses.
+    #[must_use]
+    pub fn with_policy(mut self, policy: ClientPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -366,8 +512,10 @@ impl PirHttpClient {
     /// # Errors
     ///
     /// [`ClientError::Network`] / [`ClientError::Status`] (any status
-    /// other than `200`) / [`ClientError::Wire`] (a malformed body — see
-    /// [`wire::decode_setup`]).
+    /// other than `200`) / [`ClientError::Wire`] (a malformed body, or one
+    /// the client policy refuses — a weak LWE parameter set or a geometry
+    /// inconsistent with the cuckoo parameters; see
+    /// [`wire::decode_setup_checked`] and ADR-0062).
     pub async fn setup(&self) -> Result<SetupBundle<SimplePirBackend>, ClientError> {
         Ok(self.setup_with_mode().await?.0)
     }
@@ -398,7 +546,7 @@ impl PirHttpClient {
                 NetCall::Setup,
                 self.http.get(format!("{}/setup", self.base)),
                 0,
-                MAX_SETUP_BODY_BYTES,
+                setup_body_cap(&self.policy),
                 false,
             )
             .await?;
@@ -416,8 +564,11 @@ impl PirHttpClient {
                 )))
             }
         };
+        self.observe_quarantine(&m.headers).await?;
         let bytes = m.body.unwrap_or_default();
-        let bundle = self.timed_decode(NetCall::Setup, || wire::decode_setup(&bytes))?;
+        let bundle = self.timed_decode(NetCall::Setup, || {
+            wire::decode_setup_checked(&bytes, &self.policy)
+        })?;
         Ok((bundle, mode))
     }
 
@@ -439,6 +590,7 @@ impl PirHttpClient {
                 false,
             )
             .await?;
+        self.observe_quarantine(&m.headers).await?;
         let bytes = m.body.unwrap_or_default();
         let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
             ClientError::Wire(format!(
@@ -556,9 +708,19 @@ impl PirHttpClient {
         let Some(bytes) = m.body else {
             return Ok(None); // 409: outside the retained window / wrong lineage
         };
+        self.observe_quarantine(&m.headers).await?;
         let delta = self.timed_decode(NetCall::Sync, || {
             codec::decode_block_delta(&bytes, plaintext_bits, arity)
         })?;
+        // The delta must be the one asked for. A different block would be
+        // ingested as the new head (or, if huge, brick the session), so it is
+        // rejected here, never clamped (ADR-0062, D1).
+        if delta.block != to {
+            return Err(ClientError::Wire(format!(
+                "/sync (from {from}) returned a delta for block {}, but block {to} was requested",
+                delta.block
+            )));
+        }
         Ok(Some(delta))
     }
 
@@ -593,6 +755,7 @@ impl PirHttpClient {
     ) -> Result<(Vec<SimpleResponse>, u64), ClientError> {
         let body = wire::encode_query_bundle(queries);
         let request_bytes = body.len() as u64;
+        let answer_cap = wire::response_bundle_len(reshape_row_width_per_seg);
         let m = self
             .send_measured(
                 NetCall::Answer,
@@ -600,7 +763,7 @@ impl PirHttpClient {
                     .post(format!("{}/answer?epoch={epoch}", self.base))
                     .body(body),
                 request_bytes,
-                MAX_ANSWER_BODY_BYTES,
+                answer_cap,
                 false,
             )
             .await?;
@@ -610,6 +773,7 @@ impl PirHttpClient {
                 header_u64(&m.headers, HDR_ANSWER_HANDLER_NS),
             );
         }
+        self.observe_quarantine(&m.headers).await?;
         let bytes = m.body.unwrap_or_default();
         Ok(self.timed_decode(NetCall::Answer, || {
             wire::decode_response_bundle(&bytes, reshape_row_width_per_seg, arity)

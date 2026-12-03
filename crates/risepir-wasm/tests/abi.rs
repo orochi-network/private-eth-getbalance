@@ -16,13 +16,15 @@
 //! `web/test/e2e.mjs`, which drives this same ABI through
 //! `WebAssembly.instantiate` against a running server.
 
+use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_http::wire;
 use risepir_proto::{codec, keccak256, Backend, BlockUpdate, Geometry, ValueCodec};
 use risepir_server::{RisePirServer, SetupBundle};
 use risepir_wasm::abi::*;
 use risepir_wasm::{
-    STATUS_DECODE_FAILED, STATUS_ERROR, STATUS_FOUND, STATUS_UNTRACKED, STATUS_ZERO,
+    STATUS_DECODE_FAILED, STATUS_ERROR, STATUS_FOUND, STATUS_QUARANTINED, STATUS_UNTRACKED,
+    STATUS_ZERO,
 };
 use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
 
@@ -31,7 +33,9 @@ const BUCKET_SIZE: u32 = 4;
 const FINGERPRINT_BITS: u32 = 32;
 /// Small enough to keep the whole suite quick; the geometry, codecs, and
 /// rewind logic under test are dimension-independent.
-const LWE_DIM: u32 = 512;
+// The deployed dimension: `risepir_init` refuses any bundle below the client
+// policy's LWE floor (ADR-0062), which is this default.
+const LWE_DIM: u32 = SimpleParams::DEFAULT_LWE_DIM;
 const ACCOUNTS: u64 = 1_500;
 
 fn value_codec() -> ValueCodec {
@@ -364,6 +368,74 @@ fn malformed_setup_is_rejected_without_panicking() {
     }
 }
 
+/// ADR-0062: the browser client refuses a bundle whose LWE parameters are
+/// weaker than its floor. The balances such a bundle decodes are correct, so
+/// nothing but this check tells the user their queries are no longer private.
+#[test]
+fn weak_sigma_setup_is_rejected_by_init() {
+    let server = build_server();
+    let mut bundle: SetupBundle<SimplePirBackend> = server.setup();
+    for sp in &mut bundle.backend_params {
+        let p = &sp.params;
+        sp.params = SimpleParams::new(p.lwe_dim, p.plaintext_bits, 1e-300, p.seed);
+    }
+    let weak = wire::encode_setup(&bundle);
+    // The structural decoder accepts it; only the client policy refuses.
+    assert!(wire::decode_setup(&weak).is_ok());
+
+    let n = put_input(&[1u8]);
+    assert_eq!(risepir_set_mode(n), 0);
+    let n = put_input(&weak);
+    assert_eq!(risepir_init(n), STATUS_ERROR);
+    let err = last_error();
+    assert!(err.contains("sigma") && err.contains("policy"), "{err}");
+}
+
+#[test]
+fn low_lwe_dim_setup_is_rejected_by_init() {
+    let server = build_server();
+    let mut bundle: SetupBundle<SimplePirBackend> = server.setup();
+    for sp in &mut bundle.backend_params {
+        let p = &sp.params;
+        sp.params = SimpleParams::new(512, p.plaintext_bits, p.sigma, p.seed);
+    }
+    let n = put_input(&[1u8]);
+    assert_eq!(risepir_set_mode(n), 0);
+    let n = put_input(&wire::encode_setup(&bundle));
+    assert_eq!(risepir_init(n), STATUS_ERROR);
+    assert!(last_error().contains("LWE dimension"), "{}", last_error());
+}
+
+/// A few-hundred-byte bundle that, before the policy, made the client
+/// allocate `reshape_rows * lwe_dim` words (terabytes, a wasm trap) or divide
+/// by zero. Each must be a clean `risepir_init` error — and the call returning
+/// at all is the no-abort, no-panic half of the assertion.
+#[test]
+fn hostile_geometry_setup_is_rejected_by_init() {
+    type Mutation = fn(&mut SetupBundle<SimplePirBackend>);
+    let cases: [(&str, Mutation); 4] = [
+        ("huge reshape_rows, one-column hint", |b| {
+            for sp in &mut b.backend_params {
+                sp.reshape_rows = u32::MAX;
+                sp.reshape_row_width = 1;
+            }
+        }),
+        ("k = 0", |b| b.backend_params[0].k = 0),
+        ("num_buckets = 0", |b| b.params.num_buckets = 0),
+        ("value_bits = 8", |b| b.params.value_bits = 8),
+    ];
+    for (name, mutate) in cases {
+        let server = build_server();
+        let mut bundle: SetupBundle<SimplePirBackend> = server.setup();
+        mutate(&mut bundle);
+        let n = put_input(&[1u8]);
+        assert_eq!(risepir_set_mode(n), 0);
+        let n = put_input(&wire::encode_setup(&bundle));
+        assert_eq!(risepir_init(n), STATUS_ERROR, "{name} was accepted");
+        assert!(last_error().contains("policy"), "{name}: {}", last_error());
+    }
+}
+
 #[test]
 fn malformed_answer_and_delta_bodies_are_rejected() {
     let server = build_server();
@@ -442,6 +514,106 @@ fn a_second_query_before_finishing_is_refused() {
     assert_eq!(balance_of(&output()), expected);
 }
 
+/// The wedge (#81): the host's lookup failed after `risepir_query` — here a
+/// garbage `/answer` body — and without an explicit cancel the slot stays
+/// set, so every later lookup is refused until reload. `risepir_cancel` is
+/// the host's way out; the next full lookup then succeeds.
+#[test]
+fn a_failed_answer_does_not_wedge_the_session() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, expected) = account(11);
+
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0, "{}", last_error());
+    let n = put_input(&[0xAB; 64]);
+    assert_eq!(risepir_answer(n), -1, "garbage must be rejected");
+
+    // Not auto-cleared: the guard still refuses a second query...
+    let n = put_input(&addr);
+    assert_eq!(risepir_query(n), i64::from(STATUS_ERROR));
+    assert!(
+        last_error().contains("already in flight"),
+        "{}",
+        last_error()
+    );
+
+    // ...until the host says the lookup is dead.
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+    let (status, bytes) = lookup(&server, &addr);
+    assert_eq!(status, STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&bytes), expected);
+}
+
+/// Cancel is safe to call blindly from a host's failure path: with nothing
+/// in flight, twice in a row, and it leaves the session usable.
+#[test]
+fn cancel_is_idempotent_and_needs_no_query() {
+    // No session yet: a clean error, not a panic.
+    assert_eq!(risepir_cancel(), STATUS_ERROR);
+    assert!(last_error().contains("not initialised"), "{}", last_error());
+
+    let server = build_server();
+    init(&server, true);
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+    assert_eq!(last_error(), "", "success clears the error slot");
+
+    // After a real query, cancelling twice is still fine, and the slot is gone.
+    let (addr, expected) = account(3);
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0);
+    assert_eq!(risepir_cancel(), 0);
+    assert_eq!(risepir_cancel(), 0);
+    assert_eq!(risepir_finish(), STATUS_ERROR);
+    assert!(
+        last_error().contains("no query in flight"),
+        "{}",
+        last_error()
+    );
+
+    let (status, bytes) = lookup(&server, &addr);
+    assert_eq!(status, STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&bytes), expected);
+}
+
+/// A host that fails to sync after `SyncRequired` abandons the lookup; the
+/// next one, once the delta is in, runs from scratch and sees the new block.
+#[test]
+fn cancel_after_sync_required_allows_a_fresh_query() {
+    let mut server = build_server();
+    init(&server, true);
+    let (addr, _) = account(42);
+    let key = keccak256(&addr);
+    let new_balance = 777_000_777u128;
+    let delta = server
+        .apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(key, new_balance)],
+            credits: Vec::new(),
+        })
+        .expect("apply_block");
+
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0, "{}", last_error());
+    let response_body = answer_over_wire(&server, &output());
+    let n = put_input(&response_body);
+    assert_eq!(risepir_answer(n), 1);
+    assert_eq!(risepir_finish(), STATUS_ERROR);
+    assert!(last_error().contains("sync"), "{}", last_error());
+
+    // The sync itself failed host-side: give the lookup up.
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+
+    // Later, with the delta in, a fresh lookup completes at the new block.
+    let delta_bytes = codec::encode_block_delta(&delta, server.params().plaintext_bits);
+    let n = put_input(&delta_bytes);
+    assert_eq!(risepir_ingest(n), 1, "ingest: {}", last_error());
+    let (status, bytes) = lookup(&server, &addr);
+    assert_eq!(status, STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&bytes), new_balance);
+}
+
 #[test]
 fn finish_without_a_query_is_refused() {
     let server = build_server();
@@ -471,6 +643,12 @@ fn finish_without_a_query_is_refused() {
 /// failure — checked over both regimes: single-byte flips (which should
 /// mostly be absorbed, and correct when they are) and gross corruption of
 /// the whole payload (which must be caught).
+///
+/// Since ADR-0064 "caught" has a stronger meaning for the second regime:
+/// unstructured corruption leaves a uniform rounding residual, which the
+/// noise-margin self-check turns into `STATUS_ERROR` — it no longer falls
+/// through the fingerprint scan as `STATUS_ZERO` (a silent `0x0`). The
+/// test asserts that (`caught_as_error > 0`), not only the safety property.
 #[test]
 fn a_corrupted_response_never_becomes_a_wrong_balance() {
     let server = build_server();
@@ -484,6 +662,7 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
 
     // Runs one lookup whose response bytes are mangled by `mangle`, and
     // returns `Some(balance)` if the ABI reported FOUND.
+    let caught_as_error = std::cell::Cell::new(0usize);
     let run = |mangle: &dyn Fn(&mut Vec<u8>)| -> Option<u128> {
         let n = put_input(&addr);
         assert!(risepir_query(n) > 0, "{}", last_error());
@@ -494,16 +673,20 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
         let n = put_input(&body);
         if risepir_answer(n) < 0 {
             // Rejected at the wire boundary (mangled length prefix). The
-            // in-flight query is still open — close it out cleanly so the
-            // next iteration starts from a known state.
-            let n = put_input(&clean);
-            assert!(risepir_answer(n) >= 0, "{}", last_error());
-            assert_eq!(risepir_finish(), STATUS_FOUND, "{}", last_error());
+            // in-flight query is still open — the host abandons it, as
+            // `pir.js` does, so the next iteration starts from a known state.
+            assert_eq!(risepir_cancel(), 0, "{}", last_error());
             return None;
         }
         match risepir_finish() {
             STATUS_FOUND => Some(balance_of(&output())),
-            STATUS_DECODE_FAILED | STATUS_ZERO | STATUS_ERROR => None,
+            STATUS_ERROR => {
+                if last_error().contains("noise-margin") {
+                    caught_as_error.set(caught_as_error.get() + 1);
+                }
+                None
+            }
+            STATUS_DECODE_FAILED | STATUS_ZERO => None,
             other => panic!("unexpected status {other}"),
         }
     };
@@ -534,11 +717,53 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
     // Regime 2: gross corruption, well past any noise budget. This must
     // never come back as a number — and if it somehow does, that number
     // must still be the true balance.
+    //
+    // Only each segment's payload words are mangled. The LEB128 length
+    // prefix in front of them has to survive: corrupting it is rejected at
+    // the wire boundary and never reaches `finish`, which is how this regime
+    // went unexercised before ADR-0064's assertion below existed.
+    let payload_ranges = |body: &[u8]| -> Vec<std::ops::Range<usize>> {
+        let mut pos = HEADER;
+        let mut out = Vec::new();
+        for _ in 0..ARITY {
+            let (mut len, mut shift) = (0usize, 0u32);
+            loop {
+                let b = body[pos];
+                pos += 1;
+                len |= usize::from(b & 0x7F) << shift;
+                shift += 7;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            out.push(pos..pos + 4 * len);
+            pos += 4 * len;
+        }
+        out
+    };
+    //
+    // The XOR masks 0x80 and 0xC0 flip only high bits, which move a cell by a
+    // multiple of the plaintext scale or by less than the margin: they are
+    // allowed to read as `STATUS_ZERO` (the documented Δ-aligned residual,
+    // ADR-0064) as well as to error. The pseudo-random garbling is not
+    // structured and must error.
     let mut caught = 0usize;
-    for mask in [0x80u8, 0xC0, 0xFF] {
+    for mask in [
+        0x80u8, 0xC0, 0xFF, 0x00, /* 0x00: pseudo-random garbling */
+    ] {
         let got = run(&move |body: &mut Vec<u8>| {
-            for b in body.iter_mut().skip(HEADER) {
-                *b ^= mask;
+            let mut xorshift = 0x9E37_79B9_7F4A_7C15u64;
+            for r in payload_ranges(body) {
+                for b in &mut body[r] {
+                    if mask == 0 {
+                        xorshift ^= xorshift << 13;
+                        xorshift ^= xorshift >> 7;
+                        xorshift ^= xorshift << 17;
+                        *b = xorshift as u8;
+                    } else {
+                        *b ^= mask;
+                    }
+                }
             }
         });
         match got {
@@ -552,6 +777,11 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
     assert!(
         caught > 0,
         "wholesale corruption was never caught; the integrity checks went unexercised"
+    );
+    assert!(
+        caught_as_error.get() > 0,
+        "no corrupted response was reported as a noise-margin error; unstructured \
+         corruption is falling through the scan again (ADR-0064)"
     );
 }
 
@@ -611,4 +841,268 @@ fn set_mode_byte_validates_and_initialises() {
         last_error()
     );
     assert_eq!(risepir_complete(), 0, "mode 0 = partial must stick");
+}
+
+// ── quarantine (ADR-0056, #54 tier 2) ──────────────────────────────────
+
+/// Hands the ABI a `GET /quarantine` body listing `keys`.
+fn set_quarantine(keys: &[[u8; 32]]) -> i64 {
+    let n = put_input(&risepir_proto::encode_quarantine(keys));
+    risepir_quarantine_set(n)
+}
+
+/// **`quarantined_key_reads_as_error_not_zero`**, wasm session. A quarantined
+/// key's PIR read is `NotFound` (a complete set would call that `0x0`) when
+/// the key was never placed, or another account's balance for an alias. The
+/// session must answer `QUARANTINED` — for every outcome the read decoded to.
+#[test]
+fn quarantined_key_reads_as_error_not_zero() {
+    let server = build_server();
+    init(&server, true);
+    let (absent, _) = account(ACCOUNTS + 10); // never inserted
+    let (present, balance) = account(41);
+
+    // Control, nothing quarantined: absent is ZERO, present is FOUND.
+    assert_eq!(lookup(&server, &absent).0, STATUS_ZERO);
+    let (status, out) = lookup(&server, &present);
+    assert_eq!((status, balance_of(&out)), (STATUS_FOUND, balance));
+
+    // Quarantine both (and an unrelated key).
+    assert_eq!(
+        set_quarantine(&[keccak256(&absent), keccak256(&present), [9u8; 32]]),
+        3
+    );
+    assert_eq!(risepir_quarantine_count(), 3);
+
+    // NotFound path: a complete set would have said 0x0.
+    assert_eq!(
+        lookup(&server, &absent).0,
+        STATUS_QUARANTINED,
+        "a quarantined never-placed key must not read as 0x0"
+    );
+    // Found path: the true balance is irrelevant — for an alias this number
+    // would be the *other* account's.
+    let (status, out) = lookup(&server, &present);
+    assert_eq!(
+        status, STATUS_QUARANTINED,
+        "a quarantined key never reads as a balance"
+    );
+    assert!(out.is_empty(), "no balance bytes accompany QUARANTINED");
+
+    // An account that is not listed is unaffected.
+    let (other, other_balance) = account(42);
+    let (status, out) = lookup(&server, &other);
+    assert_eq!((status, balance_of(&out)), (STATUS_FOUND, other_balance));
+}
+
+/// Even a read corrupted into a decode failure (or any other outcome) is
+/// `QUARANTINED`, never a number: the check follows the decode, whatever it
+/// said. And a partial deployment's `UNTRACKED` is also overridden.
+#[test]
+fn quarantine_overrides_every_decode_outcome() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, _) = account(23);
+    assert_eq!(set_quarantine(&[keccak256(&addr)]), 1);
+    const HEADER: usize = 13;
+    for mask in [0x80u8, 0xC0, 0xFF] {
+        let n = put_input(&addr);
+        assert!(risepir_query(n) > 0, "{}", last_error());
+        let clean = answer_over_wire(&server, &output());
+        let mut body = clean.clone();
+        for b in body.iter_mut().skip(HEADER) {
+            *b ^= mask;
+        }
+        let n = put_input(&body);
+        if risepir_answer(n) < 0 {
+            // Rejected at the wire boundary: close the query out cleanly.
+            let n = put_input(&clean);
+            assert!(risepir_answer(n) >= 0, "{}", last_error());
+        }
+        let status = risepir_finish();
+        assert!(
+            status == STATUS_QUARANTINED || status == STATUS_ERROR,
+            "mask {mask:#04x}: a quarantined key resolved to status {status}"
+        );
+    }
+
+    // Partial mode: an absent quarantined key is QUARANTINED, not UNTRACKED.
+    let (absent, _) = account(ACCOUNTS + 10);
+    init(&server, false);
+    assert_eq!(set_quarantine(&[keccak256(&absent)]), 1);
+    assert_eq!(lookup(&server, &absent).0, STATUS_QUARANTINED);
+}
+
+/// A hostile server cannot make the page hold more than the cap or a body
+/// whose length lies; the previous list survives a rejected one.
+#[test]
+fn malformed_or_oversized_quarantine_bodies_are_rejected() {
+    // No session yet.
+    let n = put_input(&risepir_proto::encode_quarantine(&[]));
+    assert!(risepir_quarantine_set(n) < 0, "needs a session");
+
+    let server = build_server();
+    init(&server, true);
+    assert_eq!(set_quarantine(&[[1u8; 32], [2u8; 32]]), 2);
+
+    // A count above the cap, with only the 4 count bytes.
+    let n = put_input(&(risepir_proto::QUARANTINE_CAP as u32 + 1).to_le_bytes());
+    assert!(risepir_quarantine_set(n) < 0);
+    assert!(last_error().contains("cap"), "{}", last_error());
+    // A count that does not match the length (truncated, and with a spare byte).
+    let mut body = risepir_proto::encode_quarantine(&[[3u8; 32], [4u8; 32]]);
+    body.pop();
+    let n = put_input(&body);
+    assert!(risepir_quarantine_set(n) < 0);
+    body.extend_from_slice(&[0, 0]);
+    let n = put_input(&body);
+    assert!(risepir_quarantine_set(n) < 0);
+    let n = put_input(&u32::MAX.to_le_bytes());
+    assert!(
+        risepir_quarantine_set(n) < 0,
+        "a hostile count is refused before any allocation"
+    );
+
+    assert_eq!(
+        risepir_quarantine_count(),
+        2,
+        "a rejected body keeps the previous list"
+    );
+}
+
+/// `finish` refuses while the answer advertised more quarantined keys than
+/// the session holds, and succeeds once the host has fetched them — the
+/// check does not rest on the host remembering to refetch.
+#[test]
+fn finish_refuses_while_the_quarantine_list_is_stale() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, balance) = account(5);
+
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0);
+    let response = answer_over_wire(&server, &output());
+    let n = put_input(&response);
+    assert!(risepir_answer(n) >= 0);
+
+    // The answer's header said 2; the session holds 0.
+    assert_eq!(risepir_quarantine_advertise(2), 0);
+    assert_eq!(risepir_finish(), STATUS_ERROR);
+    assert!(
+        last_error().contains("quarantine stale"),
+        "{}",
+        last_error()
+    );
+
+    // Recoverable: fetch, set, finish again against the same answer.
+    assert_eq!(set_quarantine(&[[7u8; 32], [8u8; 32]]), 2);
+    assert_eq!(risepir_finish(), STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&output()), balance);
+
+    // A count above the cap is refused outright.
+    assert_eq!(
+        risepir_quarantine_advertise(risepir_proto::QUARANTINE_CAP as u32 + 1),
+        STATUS_ERROR
+    );
+}
+
+// ─── delta bounds (#59, ADR-0062) ──────────────────────────────────────
+
+/// One block's real delta from `server`, plus its wire bytes.
+fn one_block_delta(server: &mut Server) -> (risepir_proto::BlockDelta, Vec<u8>) {
+    let (addr, _) = account(3);
+    let delta = server
+        .apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(keccak256(&addr), 123_456_789u128)],
+            credits: Vec::new(),
+        })
+        .expect("apply_block");
+    let bytes = codec::encode_block_delta(&delta, server.params().plaintext_bits);
+    (delta, bytes)
+}
+
+/// A delta for a block other than the one requested is refused and leaves the
+/// pending head alone; the right `to` then succeeds.
+#[test]
+fn ingest_to_rejects_a_delta_for_the_wrong_block() {
+    let mut server = build_server();
+    init(&server, true);
+    let before = risepir_pending_head();
+    let (_, bytes) = one_block_delta(&mut server);
+
+    for wrong in [0u64, 2, u64::MAX] {
+        let n = put_input(&bytes);
+        assert_eq!(risepir_ingest_to(n, wrong), i64::from(STATUS_ERROR));
+        let err = last_error();
+        assert!(
+            err.contains("block 1") && err.contains("requested"),
+            "{err}"
+        );
+        assert_eq!(
+            risepir_pending_head(),
+            before,
+            "head moved on a rejected delta"
+        );
+    }
+
+    let n = put_input(&bytes);
+    assert_eq!(risepir_ingest_to(n, 1), 1, "ingest_to: {}", last_error());
+    assert_eq!(risepir_pending_head(), 1);
+}
+
+/// Out-of-range rows and offsets through the wasm path are errors, not
+/// panics (a panic is a wasm trap that kills the page), and change nothing.
+#[test]
+fn ingest_rejects_out_of_range_delta_cells() {
+    let mut server = build_server();
+    init(&server, true);
+    let params = server.params();
+    let segment_size = params.segment_size();
+    let row_width = params.bucket_size * params.cells_per_slot();
+    let before = (risepir_pending_head(), risepir_delta_cells());
+    let arity = ARITY as usize;
+
+    let cases: [(&str, u32, u16); 4] = [
+        ("row == segment_size", segment_size, 0),
+        ("row u32::MAX", u32::MAX, 0),
+        ("offset == row_width", 0, row_width as u16),
+        ("offset u16::MAX", 0, u16::MAX),
+    ];
+    for (name, row, off) in cases {
+        let delta = risepir_proto::BlockDelta {
+            block: 1,
+            per_segment: vec![vec![(row, vec![(off, 1i64)])]; arity],
+        };
+        let bytes = codec::encode_block_delta(&delta, params.plaintext_bits);
+        // Both entry points: the old one and the checked one.
+        let n = put_input(&bytes);
+        assert_eq!(risepir_ingest(n), i64::from(STATUS_ERROR), "{name}");
+        assert!(!last_error().is_empty(), "{name}");
+        let n = put_input(&bytes);
+        assert_eq!(risepir_ingest_to(n, 1), i64::from(STATUS_ERROR), "{name}");
+        assert_eq!(
+            (risepir_pending_head(), risepir_delta_cells()),
+            before,
+            "{name}: state changed"
+        );
+    }
+
+    // The same session still ingests an honest delta afterwards.
+    let (_, bytes) = one_block_delta(&mut server);
+    let n = put_input(&bytes);
+    assert_eq!(risepir_ingest_to(n, 1), 1, "{}", last_error());
+}
+
+/// `risepir_answer_len` is exactly the length of a real `/answer` body, so a
+/// host that caps its read there never truncates an honest response.
+#[test]
+fn answer_len_is_the_exact_response_length() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, _) = account(5);
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0);
+    let response = answer_over_wire(&server, &output());
+    assert_eq!(risepir_answer_len(), response.len());
 }

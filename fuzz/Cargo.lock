@@ -945,10 +945,13 @@ version = "0.0.0"
 dependencies = [
  "ikpir-common",
  "libfuzzer-sys",
+ "risepir-client",
  "risepir-http",
  "risepir-proto",
  "risepir-rpc",
+ "risepir-server",
  "segmented-cuckoo",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -981,7 +984,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ikpir-common",
+ "rand 0.9.5",
+ "rayon",
  "reqwest",
+ "ring",
  "risepir-client",
  "risepir-feed",
  "risepir-http",

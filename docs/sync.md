@@ -73,13 +73,25 @@ against `rpc`, drop in `exex` if a node exists.
 
 - **Continuous reconciliation.** Every K blocks, sample R tracked accounts and assert
   `store[addr] == eth_getBalance(addr, our_head)` against the reference RPC. Any
-  mismatch ⇒ the feed drifted ⇒ stop serving, re-bootstrap. Hard-refresh the ~32k
+  mismatch (confirmed by one re-check) ⇒ the feed drifted ⇒ stop serving
+  (`503`, ADR-0054), re-bootstrap. Hard-refresh the ~32k
   withdrawal addresses on a slow cadence (they are most exposed to accumulated error).
 - **Stall handling.** RPC hiccup or chain stall ⇒ keep serving the last good block,
   **labelled with its number**, report stalled, never guess a newer state.
 - **Catch-up after downtime.** On restart, replay `last_applied+1 .. finalized` in
   order — each block is one epoch. Clients past the delta-ring window (300 blocks ≈
   1 hr) are told to resync from a fresh setup bundle, never served a wrong answer.
+
+- **Keys the server cannot place or identify (ADR-0056).** A `TableFull` insert,
+  a `DuplicateTag`, or two different keys with one identity in a block no longer
+  stops following: the key is quarantined, the block applies without it, and
+  every later change or credit for it is skipped. The set is published —
+  `GET /quarantine` (`count:u32-le ‖ count × 32B`, at most 1024; `503` while
+  halted) — and `/answer`, `/head`, `/setup` and `/sync` carry
+  `x-risepir-quarantine: <count>`. A client refetches the list when the count
+  differs from the one it holds and, **after decoding**, errors for a listed
+  key whatever the read said (`NotFound`/`0x0`, another account's balance, a
+  failed checksum). Aliases split across blocks are the documented residual.
 
 ## Bootstrap seam
 
