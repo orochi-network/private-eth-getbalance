@@ -5,7 +5,7 @@
 //! `/answer` path).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use axum::Router;
 // point (`setup_cache`, which awaits `inner.read()` inside it). Getting
 // these the wrong way round is either a needlessly async lock or a
 // blocking one held across a yield — the second stalls the executor.
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tower_http::timeout::TimeoutLayer;
 
 use ikpir_common::backend::simple::SimpleServerParams;
@@ -41,7 +41,51 @@ use crate::wire;
 /// starts (`docs/plan.md`'s "malformed/hostile bytes" hazard applies to
 /// the transport layer too, not just the codec: an attacker should not be
 /// able to force an unbounded read just by sending a very long body).
+///
+/// This is the router's *default* ceiling. `POST /answer`, the only route
+/// that reads a body, overrides it with a limit derived from the deployment's
+/// geometry (`answer_body_limit`, #74): the exact query-bundle length plus
+/// [`ANSWER_BODY_SLACK_BYTES`], ~0.44 MiB at the deployed geometry.
 pub const MAX_ANSWER_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+
+/// Headroom, in bytes, on top of the exact encoded query-bundle length in
+/// `POST /answer`'s body limit (`answer_body_limit`). The body is checked
+/// for its exact length by [`wire::decode_query_bundle`]; the limit only
+/// bounds what is buffered before that check, so it need not be tight.
+pub const ANSWER_BODY_SLACK_BYTES: usize = 4 * 1024;
+
+/// How many `POST /answer` scans may run at once (#74, ADR-0068). A scan is
+/// a memory-bandwidth-bound pass over the whole store (~23.6 GB at the
+/// deployed geometry, ~0.4-0.6 s), so a second concurrent scan adds almost
+/// no throughput and more than that only starves everything else.
+pub const ANSWER_MAX_RUNNING: usize = 2;
+
+/// How many `POST /answer` requests may wait for a running slot (#74,
+/// ADR-0068). A request that finds the queue full is refused `503` at once.
+/// 16 waiters at ~0.5 s per scan on two slots is a worst-case wait of about
+/// 4-8 s, under [`REQUEST_TIMEOUT`].
+pub const ANSWER_MAX_QUEUED: usize = 16;
+
+/// `Retry-After` (seconds) on an `/answer` overload `503`.
+const ANSWER_RETRY_AFTER_SECS: &str = "2";
+
+/// How many `GET /sync` coalesce-and-encode jobs may run at once (#74,
+/// ADR-0068). Separate from the `/answer` budget so a sync flood cannot
+/// starve answers or the other way round.
+pub const SYNC_MAX_RUNNING: usize = 2;
+
+/// How many encoded `/sync` responses are memoized, keyed by `(from, to)`
+/// (#74, ADR-0068). Four ~6.5 MB entries at most at the deployed ring size.
+pub const SYNC_CACHE_CAPACITY: usize = 4;
+
+/// How many encoded `/setup` buffers may be alive at once — the current
+/// cache entry plus whatever slow readers still pin from older generations
+/// (#74, ADR-0068). Past this, a request that needs a regeneration is
+/// refused `503` instead of encoding another ~553 MB buffer.
+pub const MAX_LIVE_SETUP_GENERATIONS: usize = 3;
+
+/// `Retry-After` (seconds) on a `/setup` generation-bound `503`.
+const SETUP_RETRY_AFTER_SECS: &str = "300";
 
 /// Per-request service timeout. Bounds both a slow-trickled request body
 /// and a handler stuck behind the write lock; expiry is a clean `408`,
@@ -77,6 +121,14 @@ pub const HEADER_EPOCH: &str = "x-risepir-epoch";
 /// requests against a server restart (ADR-0033; the race is the mixed
 /// `strict_not_found`/hint pair ADR-0029's notes accept).
 pub const HEADER_MODE: &str = "x-risepir-mode";
+
+/// Response header carrying [`NodeState::quarantine_count`] — how many keys
+/// the server has quarantined (ADR-0056) — on `/answer`, `/head`, `/setup`
+/// and `/sync`. A client compares it with the size of the list it holds and
+/// refetches `GET /quarantine` when they differ; the count only grows within
+/// a process, so there is no race to reason about. Same-origin by design
+/// (no CORS anywhere in this server), so no `Access-Control-Expose-Headers`.
+pub const HEADER_QUARANTINE: &str = crate::wire::HEADER_QUARANTINE;
 
 /// Point-in-time snapshot of the cross-provider reconciliation check's own
 /// health — what `GET /healthz` reports (see that handler's doc comment for
@@ -131,10 +183,15 @@ pub struct ReconcileHealth {
     /// one completed comparison resets it to `0`. See
     /// [`NodeState::record_reconcile_checkpoint`].
     pub consecutive_dark: u64,
-    /// Whether a value mismatch has permanently halted the follow loop.
-    /// Serving continues at the last good block regardless (never-wrong-
-    /// answer, not never-stale) — this field only reports that the
-    /// integrity backstop is the reason nothing new is being applied.
+    /// Whether a reconcile mismatch (or a verified-read error during
+    /// reconcile) has halted this deployment. Set by [`NodeState::halt`]
+    /// with [`HaltKind::Reconcile`] — the one source of truth for a halt —
+    /// and it means more than "nothing new is applied": the already-applied
+    /// block may be wrong, so since ADR-0054 the data routes answer `503`
+    /// ([`NodeState::is_halted`]) rather than serve it. Narrower than
+    /// [`NodeState::is_halted`], which also covers the non-reconcile
+    /// integrity stops; this flag stays `reconcile_halted` on `/healthz`
+    /// and `risepir_reconcile_halted` on `/metrics`.
     pub halted: bool,
     /// Total checkpoints that were **deferred** (ADR-0036 §3) — skipped
     /// fetching entirely because the block being applied was more than
@@ -166,6 +223,197 @@ pub struct ReconcileHealth {
     /// §4) — a gauge, not a counter: it grows as blind checkpoints queue
     /// candidates and shrinks as later checkpoints drain them.
     pub reservoir_len: u64,
+    /// Checkpoints whose reference-block cross-check completed and passed
+    /// (ADR-0060), summed across this process.
+    pub block_checks_total: u64,
+    /// Consecutive checkpoints whose reference-block cross-check could not
+    /// complete — the reference answered `null` or the fetch/parse failed.
+    /// Reset by a completed one. A reference that serves balances but not
+    /// blocks would otherwise leave the whole cross-check silently off.
+    pub block_check_dark: u64,
+    /// Of the current [`Self::block_check_dark`] streak's kind: consecutive
+    /// checkpoints where the reference answered `null` for a block at or
+    /// below the feed's finalized height (it is lagging, or the feed lies
+    /// about `finalized`). Reset by any non-`null` answer.
+    pub reference_behind: u64,
+}
+
+/// What the follow loop tells [`NodeState::record_zeroed`] about balances the
+/// feed set to `0` only by omission (ADR-0061). Every field is a count to add
+/// to the matching `GET /metrics` counter; nothing here names an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZeroedTally {
+    /// Zeroed-by-absence addresses in blocks the loop applied
+    /// (`risepir_feed_zeroed_by_absence_total`): the real frequency of the
+    /// rule.
+    pub seen: u64,
+    /// Of those, confirmed `0` (or the credit-only value) by the reference,
+    /// before the apply or later from the priority queue
+    /// (`risepir_feed_zeroed_confirmed_total`).
+    pub confirmed: u64,
+    /// Blocks held back because the reference contradicted the feed's zero,
+    /// counted per attempt (`risepir_feed_zeroed_contradicted_total`).
+    pub contradicted: u64,
+    /// Applied without a confirmation (reference unavailable, too far behind,
+    /// or past the per-block cap) and queued for the next checkpoint
+    /// (`risepir_feed_zeroed_unconfirmed_total`).
+    pub unconfirmed: u64,
+}
+
+/// How one checkpoint's reference-block cross-check ended, short of a
+/// mismatch (a mismatch halts and is never recorded here) — what
+/// [`NodeState::record_block_check`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockCheckResult {
+    /// Every compared field matched (possibly after one re-fetch).
+    Verified,
+    /// The reference answered `null` for the block.
+    ReferenceNull,
+    /// The reference could not be asked, timed out, or answered malformed.
+    Failed,
+}
+
+/// How long, in seconds, the follow loop may go without applying a block
+/// while the head is behind `finalized` — or, once caught up, without a
+/// successful `finalized` poll — before `GET /healthz` reports `503`
+/// (ADR-0053). 900 s is comfortably above the 2-3 minute state saves the
+/// follow loop runs inline (`docs/deploy.md`), so a save never trips it, and
+/// far above the ~12 s block cadence, so a healthy loop never gets near it.
+/// Deliberately *not* a lag measure: a legitimate catch-up (hours behind
+/// `finalized`, applying a block per second or so) keeps refreshing the
+/// apply timestamp and must never page.
+pub const FOLLOW_STALL_SECS: u64 = 900;
+
+/// Consecutive reconcile dark/deferred checkpoints at which the reconcile
+/// backstop is reported as degraded (`GET /healthz`'s `degraded=` line) and
+/// at which the follow loop logs its escalation (`risepir-rpc`'s
+/// `DARK_ESCALATION_THRESHOLD` is this constant) — one number, so the log
+/// line and the health line can never disagree about when the streak became
+/// worth an operator's attention.
+pub const DARK_ESCALATION_THRESHOLD: u64 = 20;
+
+/// Consecutive checkpoints at which the *reference* answering `null` for a
+/// block the feed calls finalized is reported (`degraded=reference_behind` on
+/// `GET /healthz` and a `DEGRADED` log line, ADR-0060). Small on purpose: a
+/// finalized block is ~13 minutes old, so a healthy reference has it, and a
+/// run of nulls means a lagging reference or a feed lying about `finalized`
+/// — worth a look, never a halt (ADR-0027).
+pub const REFERENCE_BEHIND_THRESHOLD: u64 = 5;
+
+/// Longest `follow_exit_reason` `GET /healthz` echoes, in characters.
+const MAX_EXIT_REASON_CHARS: usize = 300;
+
+/// Why the follow loop stopped, as far as the store's consistency goes
+/// (ADR-0053). The distinction decides how loud the stop must be: a `Dead`
+/// loop leaves a store that is consistent at its head (stale, never wrong);
+/// an `Integrity` stop means state the loop already applied may be wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    /// Already-applied state may be wrong: a reconcile mismatch, a
+    /// verified-read error in the loop, a corrupt stored value, a block
+    /// number inconsistency in the prefetcher, or a panicked follow task
+    /// (the store's state is then unknown). Recovery is a re-bootstrap.
+    Integrity,
+    /// The store is known to be consistent at its head, but nothing more
+    /// will be applied: any `apply_block` error (the apply is
+    /// all-or-nothing, so it left the store untouched), or a feed that can
+    /// no longer be followed. The deployment keeps answering, stale.
+    Dead,
+}
+
+impl StopKind {
+    /// The `follow_exit_kind=` value `GET /healthz` reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Integrity => "integrity",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+/// Which check raised an integrity halt ([`NodeState::halt`], ADR-0054).
+/// A fixed, closed set — the token is public (it is in the `503` body of
+/// every refused data route), so it is never free text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaltKind {
+    /// The cross-provider reconcile check disagreed with the store, or a
+    /// verified read inside it failed.
+    Reconcile,
+    /// Any other integrity stop ([`StopKind::Integrity`]): a corrupt stored
+    /// value, a prefetch block-number inconsistency, a verified-read error
+    /// while filtering credits or corrections, or a panicked follow task.
+    Integrity,
+}
+
+impl HaltKind {
+    /// The token in the `503` body and in the persisted halt marker.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reconcile => "reconcile",
+            Self::Integrity => "integrity",
+        }
+    }
+}
+
+/// What an integrity halt recorded ([`NodeState::halt`]): why, at which
+/// head block, and when. The first halt wins; this is what the `503` body,
+/// `GET /healthz` and the persisted `<state>.halted` marker report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaltInfo {
+    /// Which check raised the halt.
+    pub kind: HaltKind,
+    /// The specific cause, collapsed to one line and capped (it can echo a
+    /// provider's or a store's error text). Operator-facing only: it is in
+    /// the marker and `/healthz`, never in a data route's `503` body.
+    pub reason: String,
+    /// The applied head block when the halt was raised.
+    pub block: u64,
+    /// Unix seconds when the halt was raised.
+    pub unix: u64,
+}
+
+/// The follow loop's liveness record (ADR-0053) — everything `GET /healthz`
+/// and `GET /metrics` need to tell "following" from "stopped" or "wedged".
+/// All timestamps are unix seconds, `0` = never recorded this process.
+#[derive(Debug)]
+struct FollowHealth {
+    /// Whether this deployment runs a follow loop at all (`mainnet`; never
+    /// mock/demo). Set once at startup, before serving begins — the same
+    /// shape as [`ReconcileHealth::configured`].
+    configured: std::sync::atomic::AtomicBool,
+    /// `true` from [`NodeState::set_follow_configured`] until the loop is
+    /// recorded as stopped.
+    alive: std::sync::atomic::AtomicBool,
+    /// Top of every loop iteration, retries included.
+    last_tick_unix: AtomicU64,
+    /// After every successful block apply.
+    last_apply_unix: AtomicU64,
+    /// After every successful `finalized` poll.
+    last_poll_unix: AtomicU64,
+    /// Process start, the baseline for the two staleness checks until the
+    /// first apply/poll lands, so a fresh process is not born unhealthy.
+    started_unix: u64,
+    /// Why and how the loop stopped; the first recorded stop wins.
+    exit: Mutex<Option<(StopKind, String)>>,
+}
+
+/// What `GET /healthz` concluded ([`NodeState::health_verdict`]): the reason
+/// names behind a `503` (`unhealthy`) and behind a `200` that an operator
+/// should still look at (`degraded`). Both are fixed `&'static str` tokens,
+/// never free text, so they are safe in a first line and a metric.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HealthVerdict {
+    /// Reasons the deployment is unhealthy; empty = `200`.
+    pub unhealthy: Vec<&'static str>,
+    /// Reasons to look, without failing the probe.
+    pub degraded: Vec<&'static str>,
+}
+
+impl HealthVerdict {
+    /// `true` iff `GET /healthz` returns `200`.
+    pub fn healthy(&self) -> bool {
+        self.unhealthy.is_empty()
+    }
 }
 
 fn unix_now() -> u64 {
@@ -228,6 +476,9 @@ struct Inner {
 /// re-exported as [`axum::body::Bytes`]) is a refcount bump, never a copy,
 /// which is what makes handing every concurrent `/setup` caller its own
 /// clone O(1) in the number of callers instead of O(N) in encoded bytes.
+/// (Per *generation*: a slow reader keeps its generation's buffer alive after
+/// the cache has moved on, so the live total is O(live generations), which
+/// [`MAX_LIVE_SETUP_GENERATIONS`] bounds — [`SetupBuf`].)
 struct CachedSetup {
     /// The block this bundle was pinned at when it was encoded — compared
     /// against the server's *current* head to decide whether the bytes are
@@ -235,6 +486,66 @@ struct CachedSetup {
     block: u64,
     /// The full `GET /setup` response body.
     bytes: Bytes,
+}
+
+/// The owner behind a cached `/setup` response's [`Bytes`]: the encoded
+/// buffer plus a gauge of how many such buffers are alive. The gauge goes up
+/// when one is built and down when its last [`Bytes`] handle — the cache
+/// entry, a streaming response, or a `Range` slice of either, since a slice
+/// keeps the whole allocation — is dropped. That makes it the number of
+/// ~553 MB buffers actually resident, which is what
+/// [`MAX_LIVE_SETUP_GENERATIONS`] has to bound (#74).
+struct SetupBuf {
+    buf: Vec<u8>,
+    live: Arc<AtomicUsize>,
+}
+
+impl SetupBuf {
+    fn new(buf: Vec<u8>, live: Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self { buf, live }
+    }
+}
+
+impl AsRef<[u8]> for SetupBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for SetupBuf {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// [`NodeState::setup_bytes`] needed a regeneration while
+/// [`MAX_LIVE_SETUP_GENERATIONS`] encoded buffers were already alive.
+struct SetupBusy;
+
+/// Instrumentation for the admission-control tests (#74): a delay injected
+/// into the `/answer` scan and the `/sync` coalesce, and counters of how many
+/// of each actually started. All zero by default and settable only through
+/// the `#[doc(hidden)]` `NodeState::test_*` methods, which nothing in this
+/// workspace but the tests calls — no CLI flag, no environment variable.
+#[derive(Default)]
+struct TestHooks {
+    scan_delay_ms: AtomicU64,
+    coalesce_delay_ms: AtomicU64,
+    scans_started: AtomicUsize,
+    coalesces_started: AtomicUsize,
+}
+
+/// Sets its flag when dropped. The `/answer` handler holds one across the
+/// scan: if the client goes away (or the request timeout fires) the handler
+/// future is dropped, the flag is set, and a scan that has not yet started is
+/// skipped instead of burning the store's bandwidth for nobody.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Shared server state behind `Arc` (ADR-0010).
@@ -336,6 +647,26 @@ pub struct NodeState {
     /// blocking mutex must never be.
     setup_cache: AsyncMutex<Option<CachedSetup>>,
 
+    /// Running `/answer` scans (#74, ADR-0068): [`ANSWER_MAX_RUNNING`]
+    /// permits. A scan holds one for its whole duration, on a blocking
+    /// thread, even if its client has gone.
+    answer_slots: Arc<Semaphore>,
+    /// Waiting `/answer` requests: [`ANSWER_MAX_QUEUED`] permits, held from
+    /// admission until a running slot is won. No permit ⇒ `503`.
+    answer_queue: Arc<Semaphore>,
+    /// Running `/sync` coalesce-and-encode jobs ([`SYNC_MAX_RUNNING`]).
+    sync_slots: Arc<Semaphore>,
+    /// The most recent encoded `/sync` responses, `(from, to)` → bytes,
+    /// oldest first ([`SYNC_CACHE_CAPACITY`]). A key is immutable — the ring
+    /// only ever appends, and an entry is made only for a range the ring
+    /// fully covered — so eviction is the only invalidation. `std` mutex:
+    /// a few pointer moves, no `.await` inside.
+    sync_cache: Mutex<VecDeque<((u64, u64), Bytes)>>,
+    /// Encoded `/setup` buffers currently alive ([`SetupBuf`]).
+    live_setup_generations: Arc<AtomicUsize>,
+    /// Test-only instrumentation ([`TestHooks`]).
+    test_hooks: TestHooks,
+
     /// How many times [`Self::setup_bytes`] has actually (re)encoded a
     /// bundle, as opposed to serving an existing cache hit. Test-only
     /// instrumentation (see [`Self::setup_generation`]); nothing in this
@@ -407,6 +738,35 @@ pub struct NodeState {
     /// request, so it must not require locking anything the request path
     /// doesn't already need.
     answer_timing_header: std::sync::atomic::AtomicBool,
+
+    /// The follow loop's liveness record (ADR-0053): heartbeat timestamps
+    /// the loop publishes, plus why it stopped if it did. Drives
+    /// `GET /healthz`'s status code and `GET /metrics`' `risepir_follow_*`
+    /// / `risepir_healthy` gauges.
+    follow: FollowHealth,
+
+    /// The integrity-halt fast path (ADR-0054): checked first thing in
+    /// every data route, so a halted deployment stops answering with one
+    /// atomic load and no lock. Set only by [`Self::halt`], after
+    /// `halt_info` is filled in, and never cleared — recovery is a
+    /// re-bootstrap, i.e. a new process.
+    halted: std::sync::atomic::AtomicBool,
+    /// The recorded halt; the first one wins ([`Self::halt`]). A `std`
+    /// mutex for the same reason as `reconcile`: a few field accesses, no
+    /// `.await` inside.
+    halt_info: Mutex<Option<HaltInfo>>,
+    /// The applied head block, mirrored out of `inner` at construction and
+    /// after every successful apply, so [`Self::halt`] (synchronous,
+    /// callable from anywhere) can record a block without taking the async
+    /// lock. Informational only — never read to make a serving decision.
+    head_block: AtomicU64,
+    /// How many keys the server has quarantined (ADR-0056), mirrored out of
+    /// `inner` at construction and under the write lock after every apply,
+    /// so every response can carry `x-risepir-quarantine` and
+    /// [`Self::health_verdict`] can report `degraded=quarantine` without
+    /// taking the async lock. Monotone within a process (rollback truncates
+    /// only inside a failed apply, before this is updated).
+    quarantine_count: AtomicUsize,
 }
 
 /// Everything [`NodeState::apply_block_reporting`] learns about one
@@ -430,6 +790,10 @@ pub struct BlockApplyOutcome {
     /// B9: `delta.encoded_len()` — see
     /// [`NodeState::apply_block_reporting`]'s docs.
     pub delta_bytes: u64,
+    /// The keys this block newly quarantined (ADR-0056), in insertion
+    /// order — the follow loop logs each `CRITICAL` and persists the set
+    /// before journaling the block. Public chain data.
+    pub quarantine_added: Vec<risepir_proto::AddressHash>,
 }
 
 impl NodeState {
@@ -447,6 +811,8 @@ impl NodeState {
         // One-time cost, paid once at startup — see the field's docs.
         let backend_params = server.setup().backend_params;
         let epoch = wire::lineage_epoch(&backend_params);
+        let head_block = AtomicU64::new(server.block());
+        let quarantine_count = AtomicUsize::new(server.quarantine().len());
         Self {
             inner: RwLock::new(Inner {
                 server,
@@ -459,6 +825,12 @@ impl NodeState {
             reconcile: Mutex::new(ReconcileHealth::default()),
             snapshot_audit: Mutex::new("unknown".to_string()),
             setup_cache: AsyncMutex::new(None),
+            answer_slots: Arc::new(Semaphore::new(ANSWER_MAX_RUNNING)),
+            answer_queue: Arc::new(Semaphore::new(ANSWER_MAX_QUEUED)),
+            sync_slots: Arc::new(Semaphore::new(SYNC_MAX_RUNNING)),
+            sync_cache: Mutex::new(VecDeque::with_capacity(SYNC_CACHE_CAPACITY)),
+            live_setup_generations: Arc::new(AtomicUsize::new(0)),
+            test_hooks: TestHooks::default(),
             setup_generation: AtomicUsize::new(0),
             epoch,
             started: Instant::now(),
@@ -466,7 +838,38 @@ impl NodeState {
             finalized: AtomicU64::new(0),
             save_state: Mutex::new(crate::metrics::SaveState::new()),
             answer_timing_header: std::sync::atomic::AtomicBool::new(false),
+            follow: FollowHealth {
+                configured: std::sync::atomic::AtomicBool::new(false),
+                alive: std::sync::atomic::AtomicBool::new(false),
+                last_tick_unix: AtomicU64::new(0),
+                last_apply_unix: AtomicU64::new(0),
+                last_poll_unix: AtomicU64::new(0),
+                started_unix: unix_now(),
+                exit: Mutex::new(None),
+            },
+            halted: std::sync::atomic::AtomicBool::new(false),
+            halt_info: Mutex::new(None),
+            head_block,
+            quarantine_count,
         }
+    }
+
+    /// Number of quarantined keys (ADR-0056) — what `x-risepir-quarantine`
+    /// carries on `/answer`, `/head`, `/setup` and `/sync`.
+    pub fn quarantine_count(&self) -> usize {
+        self.quarantine_count.load(Ordering::Acquire)
+    }
+
+    /// The current quarantine list, insertion-ordered, copied under the read
+    /// lock.
+    pub async fn quarantined_keys(&self) -> Vec<risepir_proto::AddressHash> {
+        self.inner.read().await.server.quarantine().keys().to_vec()
+    }
+
+    /// Whether `key` is quarantined (ADR-0056) — the reconcile and
+    /// hard-refresh paths never compare such a key.
+    pub async fn is_quarantined(&self, key: &risepir_proto::AddressHash) -> bool {
+        self.inner.read().await.server.is_quarantined(key)
     }
 
     /// This deployment's hint-lineage epoch — see the field's docs and
@@ -577,6 +980,30 @@ impl NodeState {
         *h
     }
 
+    /// Record one checkpoint's reference-block cross-check outcome
+    /// ([`BlockCheckResult`], ADR-0060) and return the updated snapshot.
+    /// A checkpoint that never asked (deferred while catching up) records
+    /// nothing.
+    pub fn record_block_check(&self, result: BlockCheckResult) -> ReconcileHealth {
+        let mut h = self.reconcile_lock();
+        match result {
+            BlockCheckResult::Verified => {
+                h.block_checks_total += 1;
+                h.block_check_dark = 0;
+                h.reference_behind = 0;
+            }
+            BlockCheckResult::ReferenceNull => {
+                h.block_check_dark += 1;
+                h.reference_behind += 1;
+            }
+            BlockCheckResult::Failed => {
+                h.block_check_dark += 1;
+                h.reference_behind = 0;
+            }
+        }
+        *h
+    }
+
     /// Record one deferred-reservoir address successfully verified
     /// (ADR-0036 §4) — the same "completed comparison" convention
     /// [`ReconcileHealth::comparisons_total`] uses, counted separately into
@@ -587,6 +1014,22 @@ impl NodeState {
         self.reconcile_lock().reservoir_checks_total += 1;
     }
 
+    /// Adds `t` to the `risepir_feed_zeroed_*` counters (ADR-0061).
+    pub fn record_zeroed(&self, t: ZeroedTally) {
+        let mut c = self.counters_lock();
+        c.zeroed.seen += t.seen;
+        c.zeroed.confirmed += t.confirmed;
+        c.zeroed.contradicted += t.contradicted;
+        c.zeroed.unconfirmed += t.unconfirmed;
+    }
+
+    /// Sets the `risepir_feed_zeroed_priority_queue_len` gauge: addresses
+    /// applied as zero without a confirmation that still await the next
+    /// checkpoint (ADR-0061).
+    pub fn set_zeroed_priority_len(&self, len: u64) {
+        self.counters_lock().zeroed_priority_len = len;
+    }
+
     /// Update the deferred-reservoir size gauge
     /// ([`ReconcileHealth::reservoir_len`]) — called by the follow loop in
     /// `risepir-rpc` whenever it changes (a blind checkpoint enqueues
@@ -595,12 +1038,60 @@ impl NodeState {
         self.reconcile_lock().reservoir_len = len;
     }
 
-    /// Record that a value mismatch (or a verified-read error) has
-    /// permanently halted the follow loop. Surfaced via `/healthz`
-    /// (`reconcile_halted=1`) even though the PIR server keeps serving its
-    /// last good block — never-wrong-answer, not never-stale.
-    pub fn mark_reconcile_halted(&self) {
-        self.reconcile_lock().halted = true;
+    /// Raises the integrity halt (ADR-0054): from here on every data route
+    /// answers `503` ([`Self::is_halted`]), because state the follow loop
+    /// already applied may be wrong — a reconcile mismatch, a corrupt
+    /// stored value, an unknowable store after a panic. The single source
+    /// of truth: [`Self::record_follow_stop`] with
+    /// [`StopKind::Integrity`] ends here too, and a
+    /// [`HaltKind::Reconcile`] halt additionally sets
+    /// [`ReconcileHealth::halted`] for the `risepir_reconcile_halted`
+    /// gauge.
+    ///
+    /// Idempotent, first wins: returns `true` iff this call raised the
+    /// halt, `false` if one was already recorded (its kind, reason and
+    /// block are kept — a later report can never overwrite the specific
+    /// cause). The block recorded is the head as of the last applied block.
+    /// This crate holds no state path, so persisting the halt
+    /// (`<state>.halted`) is the caller's job, from [`Self::halt_info`].
+    pub fn halt(&self, kind: HaltKind, reason: &str) -> bool {
+        let first = {
+            let mut info = self.halt_info.lock().unwrap_or_else(|e| e.into_inner());
+            if info.is_some() {
+                false
+            } else {
+                *info = Some(HaltInfo {
+                    kind,
+                    reason: one_line(reason),
+                    block: self.head_block.load(Ordering::Relaxed),
+                    unix: unix_now(),
+                });
+                true
+            }
+        };
+        if kind == HaltKind::Reconcile {
+            // Independent of who got there first: this gauge reports that
+            // the reconcile check itself failed.
+            self.reconcile_lock().halted = true;
+        }
+        // After the info is in place, so a handler that sees the flag can
+        // always read what it says.
+        self.halted.store(true, Ordering::Release);
+        first
+    }
+
+    /// Whether an integrity halt has been raised ([`Self::halt`]) — the
+    /// check every data route makes before touching the store.
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
+    /// The recorded integrity halt, if any.
+    pub fn halt_info(&self) -> Option<HaltInfo> {
+        self.halt_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Snapshot of the current reconciliation health — what `GET /healthz`
@@ -642,6 +1133,161 @@ impl NodeState {
     /// The most recent value [`Self::set_finalized`] recorded.
     fn finalized(&self) -> u64 {
         self.finalized.load(Ordering::Relaxed)
+    }
+
+    // ─── ADR-0053: follow-loop liveness ────────────────────────────────
+    //
+    // Timestamps are passed in by the caller (the follow loop's own clock
+    // reading, as `record_save_outcome` does), so tests can pin them.
+
+    /// Declares that this deployment runs a follow loop, and that it is
+    /// alive as of now — called once at startup, before serving begins and
+    /// just before the loop is spawned (mirroring
+    /// [`Self::set_reconcile_configured`]). Mock/demo never call it, which
+    /// is what makes `GET /healthz` skip every follow check for them.
+    pub fn set_follow_configured(&self, configured: bool) {
+        self.follow.configured.store(configured, Ordering::Relaxed);
+        self.follow.alive.store(configured, Ordering::Relaxed);
+    }
+
+    /// The follow loop is at the top of an iteration (retries included).
+    pub fn record_follow_tick(&self, unix_now: u64) {
+        self.follow
+            .last_tick_unix
+            .store(unix_now, Ordering::Relaxed);
+    }
+
+    /// The follow loop just applied a block.
+    pub fn record_follow_apply(&self, unix_now: u64) {
+        self.follow
+            .last_apply_unix
+            .store(unix_now, Ordering::Relaxed);
+    }
+
+    /// The follow loop just completed a successful `finalized` poll.
+    pub fn record_follow_poll(&self, unix_now: u64) {
+        self.follow
+            .last_poll_unix
+            .store(unix_now, Ordering::Relaxed);
+    }
+
+    /// Records that the follow loop has stopped, why, and what that means
+    /// for the store ([`StopKind`]); clears `follow_alive`. The first stop
+    /// recorded wins, so a later report (the supervisor noticing the task
+    /// ended) can never overwrite the loop's own, more specific reason.
+    ///
+    /// A [`StopKind::Integrity`] stop also raises the integrity halt
+    /// ([`Self::halt`], [`HaltKind::Integrity`]): the already-applied state
+    /// may be wrong, so the data routes stop answering. A
+    /// [`StopKind::Dead`] stop does not — the store is consistent at its
+    /// head, merely stale, and keeps answering (`/healthz` still goes
+    /// `503`).
+    pub fn record_follow_stop(&self, kind: StopKind, reason: &str) {
+        let mut exit = self.follow.exit.lock().unwrap_or_else(|e| e.into_inner());
+        if exit.is_none() {
+            *exit = Some((kind, reason.to_string()));
+        }
+        drop(exit);
+        self.follow.alive.store(false, Ordering::Relaxed);
+        if kind == StopKind::Integrity {
+            self.halt(HaltKind::Integrity, reason);
+        }
+    }
+
+    /// The recorded follow stop, if any.
+    pub fn follow_exit(&self) -> Option<(StopKind, String)> {
+        self.follow
+            .exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `GET /healthz`'s verdict at wall-clock `now` (unix seconds) for a
+    /// server whose applied head is `head` (ADR-0053). Pure apart from
+    /// reading this state, so a test can pin every input.
+    ///
+    /// Unhealthy (`503`): an integrity halt (`reconcile_halted` for a
+    /// reconcile mismatch, `integrity_halted` for any other); a recorded follow stop
+    /// of either kind; a configured follow loop that is not alive; a
+    /// configured loop that is behind `finalized` and has applied nothing
+    /// for [`FOLLOW_STALL_SECS`]; a configured loop that has caught up to
+    /// the last `finalized` it saw and has not completed a poll for
+    /// [`FOLLOW_STALL_SECS`]. The poll check is judged only when caught up
+    /// because a catch-up replay applies blocks for hours without polling
+    /// again — there the apply check is the one that speaks. Both checks
+    /// measure from process start until the first apply/poll lands.
+    ///
+    /// Degraded (still `200`): a reconcile dark/deferred streak at
+    /// [`DARK_ESCALATION_THRESHOLD`], a run of [`REFERENCE_BEHIND_THRESHOLD`]
+    /// `null` reference blocks or a long streak of cross-checks that could not
+    /// complete (ADR-0060), a broken journal, a non-empty
+    /// quarantine set (ADR-0056), a follow
+    /// deployment with reconcile switched off. Follow checks are skipped
+    /// wholesale when no loop is configured (mock/demo).
+    pub fn health_verdict(&self, now: u64, head: u64) -> HealthVerdict {
+        let mut v = HealthVerdict::default();
+        let rh = self.reconcile_health();
+        if rh.halted {
+            v.unhealthy.push("reconcile_halted");
+        } else if self.is_halted() {
+            v.unhealthy.push("integrity_halted");
+        }
+        let configured = self.follow.configured.load(Ordering::Relaxed);
+        if let Some((kind, _)) = self.follow_exit() {
+            v.unhealthy.push(match kind {
+                StopKind::Integrity => "follow_stopped_integrity",
+                StopKind::Dead => "follow_stopped_dead",
+            });
+        }
+        if configured {
+            let finalized = self.finalized();
+            let since = |t: u64| {
+                let base = if t == 0 { self.follow.started_unix } else { t };
+                now.saturating_sub(base)
+            };
+            if !self.follow.alive.load(Ordering::Relaxed) {
+                v.unhealthy.push("follow_not_alive");
+            }
+            if head < finalized {
+                if since(self.follow.last_apply_unix.load(Ordering::Relaxed)) > FOLLOW_STALL_SECS {
+                    v.unhealthy.push("apply_stalled");
+                }
+            } else if since(self.follow.last_poll_unix.load(Ordering::Relaxed)) > FOLLOW_STALL_SECS
+            {
+                v.unhealthy.push("finalized_poll_stale");
+            }
+            if !rh.configured {
+                v.degraded.push("reconcile_not_configured");
+            }
+        }
+        if rh.consecutive_dark >= DARK_ESCALATION_THRESHOLD {
+            // A streak made only of deferrals is catch-up lag, not a
+            // provider problem — the same split the follow loop's log makes.
+            v.degraded
+                .push(if rh.consecutive_deferred >= rh.consecutive_dark {
+                    "reconcile_catchup"
+                } else {
+                    "reconcile_dark"
+                });
+        }
+        // ADR-0060: the reference-block cross-check is off or the reference
+        // is behind the feed's finalized height. Never unhealthy.
+        if rh.reference_behind >= REFERENCE_BEHIND_THRESHOLD {
+            v.degraded.push("reference_behind");
+        } else if rh.block_check_dark >= DARK_ESCALATION_THRESHOLD {
+            v.degraded.push("crosscheck_dark");
+        }
+        if self.save_lock().journal_broken {
+            v.degraded.push("journal_broken");
+        }
+        // Keys the server cannot place or identify (ADR-0056): still `200`
+        // — following continues — but an operator-visible capacity/attack
+        // signal, and clients refuse to answer for those keys.
+        if self.quarantine_count() > 0 {
+            v.degraded.push("quarantine");
+        }
+        v
     }
 
     /// Turns the `POST /answer` `x-risepir-answer-*-ns` timing headers on
@@ -750,6 +1396,97 @@ impl NodeState {
         self.counters_lock().answer_duration.observe(d);
     }
 
+    /// Bumps `risepir_overload_refusals_total{route}` — a request refused
+    /// `503` by admission control (#74). `route` is a literal this crate
+    /// chose, like every other label.
+    fn bump_overload(&self, route: &'static str) {
+        *self
+            .counters_lock()
+            .overload_refusals
+            .entry(route)
+            .or_insert(0) += 1;
+    }
+
+    /// `/answer` scans running right now (`risepir_answer_running`).
+    fn answer_running(&self) -> usize {
+        ANSWER_MAX_RUNNING.saturating_sub(self.answer_slots.available_permits())
+    }
+
+    /// `/answer` requests waiting for a running slot
+    /// (`risepir_answer_queued`).
+    fn answer_queued(&self) -> usize {
+        ANSWER_MAX_QUEUED.saturating_sub(self.answer_queue.available_permits())
+    }
+
+    /// `/sync` coalesce-and-encode jobs running right now
+    /// (`risepir_sync_running`).
+    fn sync_running(&self) -> usize {
+        SYNC_MAX_RUNNING.saturating_sub(self.sync_slots.available_permits())
+    }
+
+    /// Encoded `/setup` buffers currently alive
+    /// (`risepir_setup_live_generations`) — see [`SetupBuf`].
+    #[doc(hidden)]
+    pub fn live_setup_generations(&self) -> usize {
+        self.live_setup_generations.load(Ordering::SeqCst)
+    }
+
+    fn sync_cache_lock(&self) -> std::sync::MutexGuard<'_, VecDeque<((u64, u64), Bytes)>> {
+        self.sync_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The memoized encoded `/sync` response for `(from, to)`, if any, moved
+    /// to the newest position.
+    fn sync_cache_get(&self, key: (u64, u64)) -> Option<Bytes> {
+        let mut cache = self.sync_cache_lock();
+        let pos = cache.iter().position(|(k, _)| *k == key)?;
+        let entry = cache.remove(pos)?;
+        let bytes = entry.1.clone();
+        cache.push_back(entry);
+        Some(bytes)
+    }
+
+    fn sync_cache_put(&self, key: (u64, u64), bytes: Bytes) {
+        let mut cache = self.sync_cache_lock();
+        if cache.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        while cache.len() >= SYNC_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back((key, bytes));
+    }
+
+    /// Test hook: make every `/answer` scan sleep `d` (holding the read lock
+    /// and a running slot) before it starts, to stand in for a slow scan.
+    #[doc(hidden)]
+    pub fn test_set_scan_delay(&self, d: Duration) {
+        self.test_hooks
+            .scan_delay_ms
+            .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Test hook: make every `/sync` coalesce sleep `d` (holding a sync slot,
+    /// and — the property under test — no lock) before it starts.
+    #[doc(hidden)]
+    pub fn test_set_coalesce_delay(&self, d: Duration) {
+        self.test_hooks
+            .coalesce_delay_ms
+            .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Test hook: how many `/answer` scans have actually started.
+    #[doc(hidden)]
+    pub fn test_scans_started(&self) -> usize {
+        self.test_hooks.scans_started.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: how many `/sync` coalesces have actually started.
+    #[doc(hidden)]
+    pub fn test_coalesces_started(&self) -> usize {
+        self.test_hooks.coalesces_started.load(Ordering::SeqCst)
+    }
+
     /// `(cumulative /answer computations served, cumulative seconds spent
     /// computing them)` this process has observed so far — the same
     /// counter and running sum the `risepir_answer_duration_seconds`
@@ -846,7 +1583,21 @@ impl NodeState {
             process_rss_bytes: process_rss_bytes(),
             setup_bytes: self.cached_setup_bytes().await,
             setup_regenerations: self.setup_generation() as u64,
+            setup_live_generations: self.live_setup_generations() as u64,
+            answer_running: self.answer_running() as u64,
+            answer_queued: self.answer_queued() as u64,
+            sync_running: self.sync_running() as u64,
+            overload_refusals: counters.overload_refusals,
             reconcile: self.reconcile_health(),
+            integrity_halted: self.is_halted(),
+            quarantined_keys: self.quarantine_count() as u64,
+            follow: crate::metrics::FollowSnapshot {
+                configured: self.follow.configured.load(Ordering::Relaxed),
+                alive: self.follow.alive.load(Ordering::Relaxed),
+                last_apply_unix: self.follow.last_apply_unix.load(Ordering::Relaxed),
+                last_poll_unix: self.follow.last_poll_unix.load(Ordering::Relaxed),
+                healthy: self.health_verdict(unix_now(), head_block).healthy(),
+            },
             save: *self.save_lock(),
             requests: counters.requests,
             request_errors: counters.request_errors,
@@ -855,6 +1606,8 @@ impl NodeState {
             block_apply_seconds_total: counters.block_apply_seconds_total,
             block_apply_total: counters.block_apply_total,
             block_delta_bytes_total: counters.block_delta_bytes_total,
+            zeroed: counters.zeroed,
+            zeroed_priority_len: counters.zeroed_priority_len,
         };
         crate::metrics::render(&snapshot)
     }
@@ -1002,9 +1755,15 @@ impl NodeState {
         let mut inner = self.inner.write().await;
         let lock_wait = wait_t0.elapsed();
 
+        let q_before = inner.server.quarantine().len();
         let t0 = Instant::now();
         let (delta, report) = inner.server.apply_block_reporting(update)?;
         let apply_duration = t0.elapsed();
+        self.head_block
+            .store(inner.server.block(), Ordering::Relaxed);
+        let quarantine_added = inner.server.quarantine().keys()[q_before..].to_vec();
+        self.quarantine_count
+            .store(inner.server.quarantine().len(), Ordering::Release);
 
         inner.ring.push(delta.clone());
         inner.per_block.insert(delta.block, delta.clone());
@@ -1030,6 +1789,7 @@ impl NodeState {
             apply_duration,
             lock_wait,
             delta_bytes,
+            quarantine_added,
         })
     }
 
@@ -1136,7 +1896,21 @@ impl NodeState {
     /// blocking behind one encode is the intended trade — they then all
     /// get the fresh bytes rather than each paying their own 553.82 MB
     /// clone plus encode (was 830.73 MB before ADR-0034).
-    async fn setup_bytes(&self) -> (Bytes, u64) {
+    ///
+    /// # Bounded generations (#74, ADR-0068)
+    ///
+    /// A regeneration replaces the cache entry, but a connection still
+    /// streaming the old one keeps its buffer alive until the last byte is
+    /// written, and nothing times that out in-process — so what is alive is
+    /// *O(live generations)*, not O(1). When a regeneration is due and
+    /// [`MAX_LIVE_SETUP_GENERATIONS`] buffers are already alive, this returns
+    /// [`SetupBusy`] (the handler answers `503` + `Retry-After`) instead of
+    /// encoding another one, so resident memory is structurally bounded
+    /// whatever the edge in front of it is configured to do. The stale cache
+    /// entry is released *before* the check and the encode: it can never be
+    /// served again, and freeing it first keeps the peak to the live
+    /// generations plus the one being built.
+    async fn setup_bytes(&self) -> Result<(Bytes, u64), SetupBusy> {
         let mut cache = self.setup_cache.lock().await;
 
         let inner = self.inner.read().await;
@@ -1150,23 +1924,31 @@ impl NodeState {
                 let bytes = cached.bytes.clone();
                 let block = cached.block;
                 drop(inner);
-                return (bytes, block);
+                return Ok((bytes, block));
             }
         }
 
         // Absent or stale: regenerate now, still holding both locks — see
         // this method's docs for why that is the intended trade rather
-        // than a bug.
+        // than a bug. First release the stale entry and check the bound.
+        drop(cache.take());
+        if self.live_setup_generations.load(Ordering::SeqCst) >= MAX_LIVE_SETUP_GENERATIONS {
+            drop(inner);
+            return Err(SetupBusy);
+        }
         let bundle = inner.server.setup();
         drop(inner);
-        let bytes = Bytes::from(wire::encode_setup(&bundle));
+        let bytes = Bytes::from_owner(SetupBuf::new(
+            wire::encode_setup(&bundle),
+            self.live_setup_generations.clone(),
+        ));
         let block = bundle.block;
         self.setup_generation.fetch_add(1, Ordering::SeqCst);
         *cache = Some(CachedSetup {
             block,
             bytes: bytes.clone(),
         });
-        (bytes, block)
+        Ok((bytes, block))
     }
 
     /// How many times [`Self::setup_bytes`] has actually (re)encoded a
@@ -1197,8 +1979,14 @@ impl NodeState {
     /// page reach `/setup`, `/answer` and `/sync` with no CORS, no mixed
     /// content, and a `connect-src 'self'` CSP. See [`crate::web`].
     pub fn router_with_web(state: Arc<NodeState>, web: Option<crate::web::WebAssets>) -> Router {
+        // `/answer`'s body limit comes from the geometry, once, here — never
+        // a hardcoded size (#74; CLAUDE.md: never hardcode geometry).
+        let answer_limit = answer_body_limit(&state.backend_params);
         let api = Router::new()
-            .route("/answer", post(answer))
+            .route(
+                "/answer",
+                post(answer).layer(DefaultBodyLimit::max(answer_limit)),
+            )
             .route("/delta/{block}", get(delta_by_block))
             .route("/sync", get(sync))
             // No concurrency cap on this route (ADR-0028 — a
@@ -1214,31 +2002,42 @@ impl NodeState {
             //     not after the last one does. Measured: 20 throttled
             //     readers already mid-transfer did not stop a 21st request
             //     from completing with the full body.
-            // (2) the actual hazard it was meant to bound — many
-            //     concurrent 553.82 MB response buffers alive at once
-            //     (was 830.73 MB before ADR-0034) — is now structurally
-            //     impossible: every `/setup` caller gets
-            //     a refcounted clone of one shared, cached encode
-            //     (`NodeState::setup_bytes`), so live buffers are O(1) in
-            //     caller count, not O(N).
+            // (2) the hazard it was meant to bound — many concurrent
+            //     553.82 MB response buffers alive at once (was 830.73 MB
+            //     before ADR-0034) — does not scale with caller count:
+            //     every `/setup` caller of one generation gets a refcounted
+            //     clone of one shared, cached encode
+            //     (`NodeState::setup_bytes`). It does scale with the number
+            //     of *live generations* — a reader that stalls across a
+            //     regeneration pins its generation's buffer — so live
+            //     memory is O(live generations), bounded by
+            //     `MAX_LIVE_SETUP_GENERATIONS` (#74, ADR-0068): at the
+            //     bound a regeneration is refused `503`, not encoded.
             // Bandwidth exhaustion from many legitimate-*looking* `/setup`
             // fetches is still a real concern for a public deployment;
-            // that defense now belongs entirely to the reverse proxy
-            // already in front of this server (Caddy, `docs/deploy.md`
-            // §3.7) or a CDN (roadmap C3/C5) — a layer that can meter
-            // bytes actually on the wire, which an in-process limiter on a
-            // fully-materialized-body handler never could. Do not re-add a
-            // cap that holds its permit across the transfer instead of
-            // just the handler: that reintroduces exactly this ceiling.
+            // that defense belongs to the reverse proxy already in front
+            // of this server (Caddy, `docs/deploy.md` §3.7, whose `write`
+            // timeout also bounds how long a stalled reader pins a
+            // generation) or a CDN (roadmap C3/C5) — a layer that can
+            // meter bytes actually on the wire, which an in-process
+            // limiter on a fully-materialized-body handler never could.
+            // Do not re-add a cap that holds its permit across the
+            // transfer instead of just the handler: that reintroduces
+            // exactly this ceiling (ADR-0068 repeats the argument).
             .route("/setup", get(setup))
             .route("/head", get(head))
             .route("/mode", get(mode))
             .route("/recent", get(recent))
+            .route("/quarantine", get(quarantine))
             .route("/healthz", get(healthz))
             .route("/metrics", get(metrics))
             // These two bound the *API* routes only: a body limit and a
             // request timeout are about `/answer`'s attacker-controlled
-            // blob, not about handing back a preloaded static file.
+            // blob, not about handing back a preloaded static file. The
+            // limit here is the default ceiling for every other route
+            // (none of which reads a body); `/answer` carries its own,
+            // tighter one, set on the route above and so applied after
+            // this layer.
             .layer(DefaultBodyLimit::max(MAX_ANSWER_BODY_BYTES))
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
@@ -1298,6 +2097,28 @@ const ANSWER_HANDLER_NS_HEADER: HeaderName = HeaderName::from_static("x-risepir-
 /// client's pipeline forces the `/sync` that would catch the mismatch —
 /// the garbage decodes straight to a fingerprint miss, which complete
 /// mode maps to `0x0`.
+///
+/// # Admission control (#74, ADR-0068)
+///
+/// The scan is the one expensive thing a cheap request can trigger — a full
+/// pass over the store — and it used to run inline on a tokio worker with no
+/// cap, so a handful of well-formed junk queries stalled the whole runtime
+/// and an abandoned request still finished its scan. Now:
+///
+/// 1. The cheap refusals (halted, epoch gate) and the decode of the query
+///    bundle — which rejects malformed bodies — happen first, under a read
+///    lock held only for the geometry read, *before* the request is queued:
+///    garbage never takes a queue place.
+/// 2. A queue permit ([`ANSWER_MAX_QUEUED`]) is taken without waiting; none
+///    free is `503` with `Retry-After`, never a wrong answer.
+/// 3. A running slot ([`ANSWER_MAX_RUNNING`]) is awaited (the request
+///    timeout still bounds the wait), and the scan runs on a blocking
+///    thread, taking the store's read lock only once it holds the slot. The
+///    slot is released when the scan ends, not when the handler does.
+/// 4. If the handler future is dropped before the scan starts (client gone,
+///    timeout), a flag set by a drop guard makes the blocking job skip it.
+///
+/// The response bytes are exactly what the inline path produced.
 async fn answer(
     State(state): State<Arc<NodeState>>,
     RawQuery(raw): RawQuery,
@@ -1307,13 +2128,20 @@ async fn answer(
     // receiving the request body into `body` — the start of
     // `x-risepir-answer-handler-ns` below.
     let handler_t0 = Instant::now();
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let timing_enabled = state.answer_timing_header();
 
     if let Some(refusal) = epoch_gate(&state, raw.as_deref()) {
         return refusal;
     }
-    let inner = state.inner.read().await;
-    let params = inner.server.params();
+    // The geometry is fixed for the process lifetime (`inner.server` is
+    // never replaced — the only write paths are `apply_block*` and
+    // `seed_history`), so decoding against it before a slot is won is sound;
+    // `RisePirServer::answer` re-checks the query count under the lock
+    // regardless.
+    let params = state.inner.read().await.server.params();
     let expected_len_per_seg: Vec<u32> = state
         .backend_params
         .iter()
@@ -1324,38 +2152,111 @@ async fn answer(
         Ok(q) => q,
         Err(e) => return bad_request(&e, e.metric_class()),
     };
+    drop(body);
 
-    // Timed around `inner.server.answer(&queries)` **only** — not the lock
-    // acquisition above, not the wire decode/encode around it (ADR-0039).
-    // `NodeState::apply_block` sets the identical precedent for the same
-    // reason: lock-*wait* time attributed to "answer latency" would be
-    // someone else's cost (whatever held the lock before this request got
-    // it) recorded under this request's name. See `docs/adr/README.md`
-    // ADR-0039's timing-side-channel analysis for why this histogram
-    // cannot leak the queried bucket: `RisePirServer::answer` folds over
-    // `cells[start..start + seg_cells]` for every segment unconditionally,
-    // regardless of query content, so the wall-clock cost measured here is
-    // a function of this deployment's geometry alone, never of the query.
-    let t0 = Instant::now();
-    let answer_result = inner.server.answer(&queries);
-    let compute_ns = t0.elapsed();
+    let Ok(queue_permit) = state.answer_queue.clone().try_acquire_owned() else {
+        return overloaded(
+            &state,
+            "answer",
+            ANSWER_RETRY_AFTER_SECS,
+            "answer queue is full; retry shortly",
+        );
+    };
+    let Ok(run_permit) = state.answer_slots.clone().acquire_owned().await else {
+        // The semaphore is never closed; refuse rather than panic if that
+        // ever changes.
+        return overloaded(
+            &state,
+            "answer",
+            ANSWER_RETRY_AFTER_SECS,
+            "answer queue is full; retry shortly",
+        );
+    };
+    drop(queue_permit);
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+    let job_state = state.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        // Held until the scan is over, even if the handler is dropped
+        // meanwhile: the cap is on running scans, not on live handlers.
+        let _slot: OwnedSemaphorePermit = run_permit;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        // Only now, with a slot held, contend for the store's lock. A
+        // pending `apply_block` write makes this wait; the wait costs a
+        // blocking thread, not a runtime worker.
+        let inner = job_state.inner.blocking_read();
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        job_state
+            .test_hooks
+            .scans_started
+            .fetch_add(1, Ordering::SeqCst);
+        let delay_ms = job_state.test_hooks.scan_delay_ms.load(Ordering::SeqCst);
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        // Timed around `inner.server.answer(&queries)` **only** — not the
+        // lock acquisition above, not the wire decode/encode (ADR-0039).
+        // `NodeState::apply_block` sets the identical precedent for the same
+        // reason: lock-*wait* time attributed to "answer latency" would be
+        // someone else's cost (whatever held the lock before this request
+        // got it) recorded under this request's name. See
+        // `docs/adr/README.md` ADR-0039's timing-side-channel analysis for
+        // why this histogram cannot leak the queried bucket:
+        // `RisePirServer::answer` folds over `cells[start..start +
+        // seg_cells]` for every segment unconditionally, regardless of query
+        // content, so the wall-clock cost measured here is a function of
+        // this deployment's geometry alone, never of the query.
+        let t0 = Instant::now();
+        let result = inner.server.answer(&queries);
+        let compute = t0.elapsed();
+        // Read under the read lock, so the count is the one this very
+        // answer was computed at (ADR-0056).
+        let quarantined = job_state.quarantine_count();
+        Some((result, compute, quarantined))
+    });
+
+    let (answer_result, compute_ns, quarantined) = match job.await {
+        Ok(Some(done)) => done,
+        // Cancelled before it ran: nobody is waiting for this response.
+        Ok(None) => {
+            return classed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request abandoned",
+                "Cancelled",
+            )
+        }
+        Err(_) => {
+            return classed(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "answer failed",
+                "Internal",
+            )
+        }
+    };
     state.observe_answer_duration(compute_ns);
 
     let (responses, head) = match answer_result {
         Ok(r) => r,
         Err(e) => return bad_request(&e, e.metric_class()),
     };
-    drop(inner);
 
-    let mut resp = octet_response(
-        StatusCode::OK,
-        wire::encode_response_bundle(&responses, head),
+    let mut resp = with_quarantine_header(
+        octet_response(
+            StatusCode::OK,
+            wire::encode_response_bundle(&responses, head),
+        ),
+        quarantined,
     );
 
     // `--answer-timing-header` (off by default): two headers naming
     // exactly what the histogram above observes (`compute-ns`) and the
-    // whole handler's own wall-clock span (`handler-ns`, decode + read-
-    // lock wait + compute + encode — everything from `handler_t0` to
+    // whole handler's own wall-clock span (`handler-ns`, decode + queue
+    // wait + lock wait + compute + encode — everything from `handler_t0` to
     // here). Both are safe to expose for the identical reason the
     // histogram itself is (ADR-0039's timing-side-channel analysis,
     // referenced above): `RisePirServer::answer` folds over the *entire*
@@ -1365,7 +2266,8 @@ async fn answer(
     // only on this success path (an error response has no well-defined
     // "compute" duration to report) and only when the flag is on; when it
     // is off, neither header is inserted and nothing else about this
-    // response changes.
+    // response changes. (`handler-ns` now includes time queued behind other
+    // scans: it is a function of load, never of the query.)
     if timing_enabled {
         let handler_ns = handler_t0.elapsed();
         let h = resp.headers_mut();
@@ -1397,6 +2299,9 @@ async fn delta_by_block(
     Path(block): Path<u64>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     if parse_epoch_param(raw.as_deref()) != Some(state.epoch.as_str()) {
         return classed(
             StatusCode::NOT_FOUND,
@@ -1433,9 +2338,23 @@ async fn delta_by_block(
 /// another bootstrap's hint decodes to garbage, and in complete mode
 /// garbage can surface as a silent `0x0`). Either way the client must
 /// resync from `/setup`. Unparseable query params are rejected with
-/// `400`, never treated as `0`/silently ignored. Read lock only.
+/// `400`, never treated as `0`/silently ignored. The read lock is held only
+/// for the retention check; coalescing and encoding run off it, on a bounded
+/// blocking pool, with the last few encoded responses memoized (#74).
 async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> Response {
-    if let Some(refusal) = epoch_gate(&state, raw.as_deref()) {
+    let resp = sync_inner(&state, raw).await;
+    if resp.status() == StatusCode::OK {
+        with_quarantine_header(resp, state.quarantine_count())
+    } else {
+        resp
+    }
+}
+
+async fn sync_inner(state: &Arc<NodeState>, raw: Option<String>) -> Response {
+    if let Some(refusal) = halted_refusal(state) {
+        return refusal;
+    }
+    if let Some(refusal) = epoch_gate(state, raw.as_deref()) {
         return refusal;
     }
     let Some((from, to)) = raw.as_deref().and_then(parse_sync_query) else {
@@ -1446,18 +2365,73 @@ async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> R
         );
     };
 
-    let inner = state.inner.read().await;
-    let plaintext_bits = inner.server.params().plaintext_bits;
-    let delta = inner.ring.range(from, to);
-    drop(inner);
-
-    match delta {
-        Some(delta) => octet_response(StatusCode::OK, codec::encode_block_delta(&delta, plaintext_bits)),
-        None => classed(
+    // Under the read lock: only the retention/completeness check and the
+    // collection of the range's shared per-block deltas (pointer copies).
+    // The coalesce and the encode — the expensive part — happen after the
+    // lock is gone (#74, ADR-0068), so a maximal range no longer holds up
+    // `apply_block`'s write lock, and through it every new reader.
+    let (plaintext_bits, selected) = {
+        let inner = state.inner.read().await;
+        (
+            inner.server.params().plaintext_bits,
+            inner.ring.select(from, to),
+        )
+    };
+    let out_of_window = || {
+        classed(
             StatusCode::CONFLICT,
             "requested range is outside the retained delta window; a full resync via /setup is required",
             "OutOfWindow",
-        ),
+        )
+    };
+    // The 409 check has run; only a range the ring fully covers reaches the
+    // cache, so a hit can never turn a 409 into a 200.
+    let Some(selected) = selected else {
+        return out_of_window();
+    };
+    let key = (from, to);
+    if let Some(bytes) = state.sync_cache_get(key) {
+        return octet_response(StatusCode::OK, bytes);
+    }
+
+    let Ok(slot) = state.sync_slots.clone().acquire_owned().await else {
+        return overloaded(
+            state,
+            "sync",
+            ANSWER_RETRY_AFTER_SECS,
+            "sync is busy; retry shortly",
+        );
+    };
+    let job_state = state.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot: OwnedSemaphorePermit = slot;
+        // A request that waited behind an identical one finds its result
+        // here instead of coalescing again: a bootstrap herd all asking
+        // `(setup block, head)` costs one coalesce.
+        if let Some(bytes) = job_state.sync_cache_get(key) {
+            return Some(bytes);
+        }
+        job_state
+            .test_hooks
+            .coalesces_started
+            .fetch_add(1, Ordering::SeqCst);
+        let delay_ms = job_state
+            .test_hooks
+            .coalesce_delay_ms
+            .load(Ordering::SeqCst);
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let refs: Vec<&BlockDelta> = selected.iter().map(|d| d.as_ref()).collect();
+        let delta = BlockDelta::coalesce_refs(&refs).ok()?;
+        let bytes = Bytes::from(codec::encode_block_delta(&delta, plaintext_bits));
+        job_state.sync_cache_put(key, bytes.clone());
+        Some(bytes)
+    });
+    match job.await {
+        Ok(Some(bytes)) => octet_response(StatusCode::OK, bytes),
+        Ok(None) => out_of_window(),
+        Err(_) => classed(StatusCode::INTERNAL_SERVER_ERROR, "sync failed", "Internal"),
     }
 }
 
@@ -1538,7 +2512,33 @@ async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> R
 /// is method-specific, and a test pins that a `HEAD` gets the right status
 /// and headers with (as always for `HEAD`) no body.
 async fn setup(State(state): State<Arc<NodeState>>, headers: HeaderMap) -> Response {
-    let (bytes, block) = state.setup_bytes().await;
+    let resp = setup_inner(&state, headers).await;
+    // 200, 206 and 304 all describe the bundle; a refusal or a 416 does not.
+    if matches!(
+        resp.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        with_quarantine_header(resp, state.quarantine_count())
+    } else {
+        resp
+    }
+}
+
+async fn setup_inner(state: &Arc<NodeState>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = halted_refusal(state) {
+        return refusal;
+    }
+    let (bytes, block) = match state.setup_bytes().await {
+        Ok(x) => x,
+        Err(SetupBusy) => {
+            return overloaded(
+                state,
+                "setup",
+                SETUP_RETRY_AFTER_SECS,
+                "setup is busy: too many bundle generations are still being downloaded; retry later",
+            );
+        }
+    };
     let etag = format!("\"setup-{}-{block}\"", state.epoch);
     // Epoch is 16 lowercase-hex chars and `block` plain ASCII decimal
     // digits, so this can never contain a byte a `HeaderValue` rejects.
@@ -1642,10 +2642,17 @@ async fn setup(State(state): State<Arc<NodeState>>, headers: HeaderMap) -> Respo
 /// re-bootstrap; here, the same atomicity argument applies to `/head`
 /// instead of `/setup`, and for the same reason). Read lock only.
 async fn head(State(state): State<Arc<NodeState>>) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let inner = state.inner.read().await;
     let h = inner.server.block();
+    let quarantined = state.quarantine_count();
     drop(inner);
-    let mut resp = octet_response(StatusCode::OK, h.to_le_bytes().to_vec());
+    let mut resp = with_quarantine_header(
+        octet_response(StatusCode::OK, h.to_le_bytes().to_vec()),
+        quarantined,
+    );
     let hdrs = resp.headers_mut();
     hdrs.insert(
         HEADER_EPOCH,
@@ -1667,6 +2674,34 @@ async fn mode(State(state): State<Arc<NodeState>>) -> Response {
     octet_response(StatusCode::OK, vec![u8::from(state.complete)])
 }
 
+/// `GET /quarantine`: the keys this server has quarantined (ADR-0056, #54
+/// tier 2) as `count:u32-le ‖ count × 32-byte address hash`
+/// (`risepir_proto::encode_quarantine`), at most
+/// [`risepir_proto::QUARANTINE_CAP`] of them.
+///
+/// A quarantined key is one the server could not place in the filter or
+/// tell apart from another: its read decodes to `NotFound` (`0x0` in
+/// complete mode), to *another account's* balance (an alias), or to a failed
+/// checksum — so a client must check this list **after** decoding and fail
+/// loudly for any listed key, whatever the decode said. The set is public
+/// chain data (address hashes), identical for every caller and fetched
+/// wholesale, so serving it carries no per-query information. Refused with
+/// `503` while the deployment is integrity-halted, like every data route;
+/// `Cache-Control: no-cache` because the list grows. Read lock only.
+async fn quarantine(State(state): State<Arc<NodeState>>) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
+    let inner = state.inner.read().await;
+    let body = inner.server.quarantine().encode();
+    let count = inner.server.quarantine().len();
+    drop(inner);
+    let mut resp = with_quarantine_header(octet_response(StatusCode::OK, body), count);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
 /// `GET /recent`: up to [`RECENT_CAPACITY`] recently-touched addresses,
 /// newest first, as `count:u32-le ‖ count × 20 bytes` — the same binary
 /// discipline as every other response here, and trivially parsed by the
@@ -1676,6 +2711,9 @@ async fn mode(State(state): State<Arc<NodeState>>) -> Response {
 /// query: see [`NodeState`]'s `recent` field for why serving it does not
 /// weaken the PIR property.
 async fn recent(State(state): State<Arc<NodeState>>) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let recent = state.recent.read().await;
     let mut body = Vec::with_capacity(4 + recent.len() * 20);
     body.extend_from_slice(&(recent.len() as u32).to_le_bytes());
@@ -1690,8 +2728,21 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 }
 
 /// `GET /healthz`: liveness + readiness, plus the reconcile check's own
-/// health (ADR-0027) and the post-bootstrap snapshot audit's one-line
-/// summary (ADR-0040), as plain text — `200` with one value/line per line:
+/// health (ADR-0027), the post-bootstrap snapshot audit's one-line summary
+/// (ADR-0040) and the follow loop's liveness (ADR-0053), as plain text with
+/// one value/line per line. A tri-state verdict:
+///
+/// - **`200`, first line `ok <head-block>`** — healthy. A `degraded=` line
+///   may still name something worth a look (a long reconcile dark streak, a
+///   broken journal, reconcile switched off on a follow deployment, a
+///   non-empty quarantine set).
+/// - **`503`, first line `unhealthy <reason>[,<reason>…] <head-block>`** —
+///   an integrity halt is raised (`reconcile_halted` / `integrity_halted`;
+///   the data routes are answering `503` too, ADR-0054), the follow loop has stopped (either
+///   [`StopKind`]), is not alive, has applied nothing for
+///   [`FOLLOW_STALL_SECS`] while behind `finalized`, or (caught up) has not
+///   polled `finalized` for that long, or the request timed out behind a
+///   stuck writer. See [`NodeState::health_verdict`].
 ///
 /// ```text
 /// ok <head-block>
@@ -1708,14 +2759,29 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 /// reconcile_reservoir_checks_total=<u64>
 /// reconcile_reservoir_len=<u64>
 /// snapshot_audit=<"unknown" | "checked=.. disagreed=.. block=.. rate=.. ci=[..,..]">
+/// follow_configured=<0|1>
+/// follow_alive=<0|1>
+/// follow_last_tick_unix=<u64>
+/// follow_last_poll_unix=<u64>
+/// follow_last_apply_unix=<u64>
+/// follow_exit_kind=<none|integrity|dead>
+/// follow_exit_reason=<none|text>
+/// degraded=<none|reason[,reason…]>
+/// integrity_halted=<0|1>
+/// integrity_halt_kind=<none|reconcile|integrity>
+/// integrity_halt_block=<u64>
+/// integrity_halt_unix=<u64>
+/// integrity_halt_reason=<none|text>
+/// quarantined_keys=<u64>
 /// ```
 ///
-/// e.g. `ok 19123456` followed by twelve `reconcile_*=…` lines and one
-/// `snapshot_audit=…` line. The three `deferred_total`/
-/// `reservoir_checks_total`/`reservoir_len` lines are an ADR-0036 addition
-/// and `snapshot_audit` an ADR-0040 one, both appended after
-/// `reconcile_halted` — every existing line above them is unchanged, in the
-/// same order.
+/// The `reconcile_*` and `snapshot_audit` lines are ADR-0027/0036/0040
+/// additions and unchanged; the six `follow_*` lines and `degraded` are
+/// ADR-0053's, appended after them; the five `integrity_halt*` lines are
+/// ADR-0054's, appended after those (the halt's reason is operator-facing
+/// text and lives only here and in the `<state>.halted` marker, never in a
+/// data route's `503` body); `quarantined_keys` is ADR-0056's, appended last —
+/// when non-zero `degraded` also names `quarantine`, still `200`.
 ///
 /// `snapshot_audit`'s *value* packs several numbers into itself rather than
 /// getting one line per number: this crate does not know (and should not
@@ -1726,33 +2792,51 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 ///
 /// # Compatibility guarantee
 ///
-/// The **first line is, byte for byte, exactly what it always was:
-/// `ok <head-block>` and nothing else on that line.** Any existing monitor
-/// that checks a status-line prefix or reads only the first line keeps
-/// working unmodified. Every `reconcile_*` line is a pure addition below
-/// it, one `key=value` pair per line, in the fixed order above. A field is
-/// always present, never omitted — a deployment that does not reconcile at
-/// all (mock/demo, or `mainnet --reconcile-every 0`) still emits every
-/// line, with `reconcile_configured=0`: an *absent* field would read as
-/// "healthy" to a monitor that does not know better, which is precisely
-/// the blind spot this endpoint exists to close. This stays plain text
-/// (not JSON) deliberately — `/healthz` was already this crate's one
-/// text-format exception to the binary-everywhere-else rule (`docs/plan.md`
-/// ADR-0006), and a handful of counters does not earn a second format.
+/// For a healthy deployment the **first line is, byte for byte, exactly what
+/// it always was: `ok <head-block>` and nothing else on that line**, and
+/// every existing line keeps its place. Any monitor that reads only the
+/// first line of a `200` keeps working unmodified; one that keys on the
+/// status code now also learns about a stopped follow loop. A field is
+/// always present, never omitted — a deployment with no follow loop
+/// (mock/demo) still emits every `follow_*` line, with `follow_configured=0`
+/// and every follow check skipped, so `risepir-rpc mock` stays `200`. This
+/// stays plain text (not JSON) deliberately — `/healthz` was already this
+/// crate's one text-format exception to the binary-everywhere-else rule
+/// (`docs/plan.md` ADR-0006), and a handful of counters does not earn a
+/// second format.
 ///
 /// Taking the read lock for the head number is deliberate: a server wedged
 /// behind a stuck writer fails this probe via the request timeout instead
-/// of reporting healthy while unable to answer. For monitors, a stalling
-/// head number is the block-lag signal (roadmap C7); the reconcile fields
-/// are the integrity-check-lag signal — anything beyond that belongs to
-/// real metrics, not a health probe.
+/// of reporting healthy while unable to answer. Deliberately **not**
+/// lag-based: a legitimate catch-up (hours behind `finalized`) is healthy as
+/// long as blocks keep applying; lag is a `GET /metrics` alert
+/// (`risepir_block_lag`), not a page.
 async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
     let inner = state.inner.read().await;
     let h = inner.server.block();
     drop(inner);
     let rh = state.reconcile_health();
+    let verdict = state.health_verdict(unix_now(), h);
+    let (exit_kind, exit_reason) = match state.follow_exit() {
+        Some((kind, reason)) => (kind.as_str(), one_line(&reason)),
+        None => ("none", "none".to_string()),
+    };
+    let (halt_kind, halt_block, halt_unix, halt_reason) = match state.halt_info() {
+        Some(i) => (i.kind.as_str(), i.block, i.unix, one_line(&i.reason)),
+        None => ("none", 0, 0, "none".to_string()),
+    };
+    let first = if verdict.healthy() {
+        format!("ok {h}")
+    } else {
+        format!("unhealthy {} {h}", verdict.unhealthy.join(","))
+    };
+    let degraded = if verdict.degraded.is_empty() {
+        "none".to_string()
+    } else {
+        verdict.degraded.join(",")
+    };
     let body = format!(
-        "ok {h}\n\
+        "{first}\n\
          reconcile_configured={}\n\
          reconcile_last_checkpoint_block={}\n\
          reconcile_last_checkpoint_unix={}\n\
@@ -1765,7 +2849,21 @@ async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
          reconcile_deferred_total={}\n\
          reconcile_reservoir_checks_total={}\n\
          reconcile_reservoir_len={}\n\
-         snapshot_audit={}\n",
+         snapshot_audit={}\n\
+         follow_configured={}\n\
+         follow_alive={}\n\
+         follow_last_tick_unix={}\n\
+         follow_last_poll_unix={}\n\
+         follow_last_apply_unix={}\n\
+         follow_exit_kind={exit_kind}\n\
+         follow_exit_reason={exit_reason}\n\
+         degraded={degraded}\n\
+         integrity_halted={}\n\
+         integrity_halt_kind={halt_kind}\n\
+         integrity_halt_block={halt_block}\n\
+         integrity_halt_unix={halt_unix}\n\
+         integrity_halt_reason={halt_reason}\n\
+         quarantined_keys={}\n",
         u8::from(rh.configured),
         rh.last_checkpoint_block,
         rh.last_checkpoint_unix,
@@ -1779,8 +2877,30 @@ async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
         rh.reservoir_checks_total,
         rh.reservoir_len,
         state.snapshot_audit_line(),
+        u8::from(state.follow.configured.load(Ordering::Relaxed)),
+        u8::from(state.follow.alive.load(Ordering::Relaxed)),
+        state.follow.last_tick_unix.load(Ordering::Relaxed),
+        state.follow.last_poll_unix.load(Ordering::Relaxed),
+        state.follow.last_apply_unix.load(Ordering::Relaxed),
+        u8::from(state.is_halted()),
+        state.quarantine_count(),
     );
-    (StatusCode::OK, body).into_response()
+    let status = if verdict.healthy() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, body).into_response()
+}
+
+/// `reason` collapsed to one line and capped, so a multi-line error cannot
+/// forge an extra `key=value` line in `GET /healthz`.
+fn one_line(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_EXIT_REASON_CHARS)
+        .collect()
 }
 
 /// `GET /metrics`: aggregate operational counters in Prometheus text
@@ -1833,6 +2953,7 @@ fn route_label(path: &str) -> &'static str {
         "/head" => "head",
         "/mode" => "mode",
         "/recent" => "recent",
+        "/quarantine" => "quarantine",
         "/healthz" => "healthz",
         "/metrics" => "metrics",
         "/status" => "status",
@@ -1903,6 +3024,16 @@ async fn track_metrics(State(state): State<Arc<NodeState>>, req: Request, next: 
 
 // ─── small helpers ────────────────────────────────────────────────────
 
+/// Stamps `x-risepir-quarantine: <count>` (ADR-0056) onto `resp`.
+fn with_quarantine_header(mut resp: Response, count: usize) -> Response {
+    resp.headers_mut().insert(
+        HeaderName::from_static(HEADER_QUARANTINE),
+        HeaderValue::from_str(&count.to_string())
+            .expect("a decimal count is always a valid header value"),
+    );
+    resp
+}
+
 /// Builds a `200`-or-caller-chosen-`status` response with an explicit
 /// `application/octet-stream` content type — every successful response
 /// this crate returns is raw binary, never text or JSON. Generic over
@@ -1935,6 +3066,83 @@ fn if_none_match_hits(raw: &HeaderValue, etag: &str) -> bool {
         let tok = tok.trim();
         tok == "*" || tok == etag || tok.strip_prefix("W/").map(str::trim) == Some(etag)
     })
+}
+
+/// `POST /answer`'s body limit for a deployment with these per-segment
+/// geometries: the exact encoded query-bundle length
+/// ([`wire::query_bundle_len`]) plus [`ANSWER_BODY_SLACK_BYTES`]. Computed
+/// once at router construction from the live geometry, never hardcoded.
+fn answer_body_limit(backend_params: &[SimpleServerParams]) -> usize {
+    let lens: Vec<u32> = backend_params.iter().map(|sp| sp.reshape_rows).collect();
+    wire::query_bundle_len(&lens).saturating_add(ANSWER_BODY_SLACK_BYTES)
+}
+
+/// A `503` from admission control (#74): `Retry-After` and
+/// `Cache-Control: no-store`, tagged `class="Overloaded"` for
+/// `risepir_request_errors_total` and counted per route in
+/// `risepir_overload_refusals_total`. The refusal is an error, never a
+/// degraded answer.
+fn overloaded(
+    state: &NodeState,
+    route: &'static str,
+    retry_after: &'static str,
+    msg: &'static str,
+) -> Response {
+    state.bump_overload(route);
+    let mut resp = classed(StatusCode::SERVICE_UNAVAILABLE, msg, "Overloaded");
+    let h = resp.headers_mut();
+    h.insert(header::RETRY_AFTER, HeaderValue::from_static(retry_after));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// How long a halted deployment tells clients to wait before retrying, in
+/// seconds (`Retry-After` on the `503`). An integrity halt does not clear
+/// by itself — recovery is an operator re-bootstrap, which takes hours — so
+/// this is deliberately long: it keeps well-behaved clients from hammering
+/// a deployment that cannot answer.
+const HALT_RETRY_AFTER_SECS: &str = "3600";
+
+/// The integrity-halt gate (ADR-0054), called first thing in every handler
+/// that serves store-derived data (`/answer`, `/sync`, `/delta/{block}`,
+/// `/setup`, `/head`, `/recent`): `None` while the deployment is sound, or
+/// the `503` every one of them answers once [`NodeState::halt`] has been
+/// raised. One atomic load on the healthy path.
+///
+/// The body is `halted: <kind> at block <n>` — fixed tokens and a number,
+/// no reason text (that can echo provider/store error strings and lives in
+/// `/healthz` and the marker, for the operator). `Retry-After` and
+/// `Cache-Control: no-store` keep a client or an intermediary from
+/// retrying aggressively or caching the refusal. Tagged
+/// `class="Halted"` for `risepir_request_errors_total`.
+///
+/// `/healthz`, `/mode`, `/metrics` and the static web assets are exempt on
+/// purpose: the operator and the status page must still be able to see why
+/// the deployment stopped (`/mode` is a constant, derived from no store
+/// state).
+fn halted_refusal(state: &NodeState) -> Option<Response> {
+    if !state.is_halted() {
+        return None;
+    }
+    let (kind, block) = match state.halt_info() {
+        Some(info) => (info.kind.as_str(), info.block),
+        // Unreachable: the flag is stored after the info. A defensive,
+        // still-honest body rather than a panic.
+        None => ("integrity", 0),
+    };
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("halted: {kind} at block {block}"),
+    )
+        .into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(HALT_RETRY_AFTER_SECS),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.extensions_mut().insert(ErrorClass("Halted"));
+    Some(resp)
 }
 
 /// `400 Bad Request` with `err`'s `Display` text as the body — the uniform

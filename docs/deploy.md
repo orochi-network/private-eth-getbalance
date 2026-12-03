@@ -28,9 +28,13 @@ recorded evidence).
   `debug_traceBlockByNumber` + `prestateTracer` — the per-block balance change set.
 - **Confirm** (default `https://ethereum-rpc.publicnode.com`, keyless, free): an
   *independent operator* whose `eth_getBalance` the follow loop diffs sampled
-  accounts against every `--reconcile-every` blocks. A mismatch halts following
-  (serving continues, labelled, at the last good block) — the never-wrong-answer
-  backstop against a buggy or lying feed.
+  accounts against, on average, every `--reconcile-every` blocks (a per-block
+  random trial, not a fixed cadence: ADR-0059), and whose `eth_getBlockByNumber`
+  for the same block (hash, transactions, withdrawals, every sender) the
+  follow loop compares with the feed's at each checkpoint (ADR-0060). A mismatch (re-checked once
+  before it counts) halts the deployment: it stops following *and stops
+  answering* (`503` on every data route) until it is re-bootstrapped (ADR-0054)
+  — the never-wrong-answer backstop against a buggy or lying feed.
 - We follow `finalized` (ADR-0007): `"latest"` on this endpoint is ~13 min behind
   the public chain's `"latest"`, by design, and reorg handling does not exist
   because finalized blocks cannot reorg.
@@ -445,6 +449,17 @@ actually applied aborts the restart rather than serve a state that cannot be
 trusted, and the error names `--no-journal-restore` as the way to start from
 the base save alone instead (ADR-0037).
 
+**Do not lower the LWE dimension (ADR-0062).** `--lwe-dim` (default 1275) and the
+error width are the privacy parameters of every query, and every client — the
+Rust front end and the browser — now refuses a `/setup` bundle whose LWE
+dimension is below **1275** or whose `sigma` is below **6.4**, or whose geometry
+is not the one derived from its own cuckoo parameters, with a policy error
+rather than a degraded service. A server run with `--lwe-dim` below 1275 is
+therefore refused by every client; raising it (up to 4096, within the
+2 GiB hint-plus-`A` footprint ceiling) is accepted. The floor lives in the
+client code (`risepir-http`'s `ClientPolicy`), not in a setting, so lowering it is
+a code change and an ADR, never an operator flag.
+
 ### 2.3 Hardware / cost
 
 **These numbers were revised upward on 2026-07-26**, when the gate query was
@@ -529,6 +544,30 @@ which is why the target moved too, not just the arity.)
   connect and show balances that lag public `"latest"` by ~13 min (finalized).
   Anything the wallet does beyond balance display needs the proxy, with the
   stated leak.
+- Who may call the local port (ADR-0067, #73). The JSON-RPC listener answers
+  only `Content-Type: application/json` (`curl` needs
+  `-H 'content-type: application/json'`; `curl -d` alone sends a form type and
+  gets `415`), a `Host` of `localhost` or an IP literal (`403` otherwise; add
+  a DNS name with `--allow-host <name>`, repeatable), and no web `Origin`
+  (`403`; a local dapp at `http://localhost:3000` opts in with
+  `--allow-origin http://localhost:3000`, repeatable, exact string, which also
+  makes the port answer that origin's CORS preflight; with no
+  `--allow-origin` the port never sends a CORS header). MetaMask's custom
+  network works unchanged: its requests carry a browser-extension origin
+  (`chrome-extension://...`, `moz-extension://...`), which is always allowed.
+  That last point is reasoned from how browsers stamp extension requests and
+  **has not been tested against a real MetaMask**: test it once after
+  deploying (a refusal is `403` for `Host`/`Origin`, `415` for `Content-Type`). `cast`, `ethers`, `viem` and `alloy` send
+  `application/json` and no `Origin`, so they are unaffected. The PIR port
+  (`:8645`) is public by design and is not guarded this way.
+- `--proxy-upstream` hardening (ADR-0067): the upstream URL is never sent back
+  to the caller (errors are fixed strings) and the startup warning prints only
+  its scheme and host, because the URL may carry an API key; redirects are not
+  followed, the connect/total timeouts are 5 s / 30 s, and a response over 8 MiB
+  is refused; only `eth_*`, `net_*`, `web3_*` are forwarded, and
+  `eth_sendTransaction`, `eth_sign*`, `eth_accounts`, `eth_coinbase` are
+  refused with `-32601` (they matter only if the upstream is a local node with
+  unlocked accounts).
 - What the PIR server sees per query: LWE query vectors and which of its own
   endpoints you hit — never the address, and (by LWE hardness) nothing statistical
   about it either. The delta stream is identical bytes for every client.
@@ -727,17 +766,32 @@ wait-for-`state saved; exiting` recipe with no wrapper shell to mis-signal.
 Edit the `User=`/path lines to the VM login, `cp` to `/etc/systemd/system/`,
 `systemctl enable --now risepir`; logs via `journalctl -u risepir -f`. The
 tmux recipe stays valid for throwaway runs; anything that should outlive a
-reboot belongs under the unit. A liveness probe is served at
-`GET /healthz` on `:8645` (`ok <head-block>` — a stalling number is the
-block-lag signal).
+reboot belongs under the unit. A health probe is served at
+`GET /healthz` on `:8645`: `200` with first line `ok <head-block>` when
+healthy, **`503`** with first line `unhealthy <reason> <head-block>` when the
+follow loop has stopped, died, or stalled (ADR-0053; the full contract is in
+§4). The follow loop is supervised *inside* the process: when it stops — an
+`apply_block` failure, a reconcile mismatch, a panic — the process
+deliberately **stays up** and reports it, rather than exiting. `Restart=`
+would otherwise loop a state load (about 77 minutes on the deployed host) for
+a failure the restart cannot fix, and would burn the start limit; staying up
+keeps `GET /healthz` and `GET /metrics` readable. So "the unit is `active`"
+no longer means "following": point the external probe at `GET /healthz` and
+alert on a non-`200` (or on the host being unreachable). An *integrity* stop
+goes further (ADR-0054): the process stays up but answers `503` on the data
+routes, writes no more state, and leaves a `<state>.halted` marker that makes
+the next start refuse with **exit status 78** — which the unit lists under
+`RestartPreventExitStatus=78`, so systemd does not spin on it (§4 has the
+recovery).
 
 **State-file backup & restore (drill it once before trusting it):** the
 state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
 xxh3 checksum, so a copy is a valid backup exactly when `load` accepts it.
 
 ```bash
-# back up (server running is fine — copy the *state* file and its *.journal*
-# sidecar together, never the .tmp; the autosave, ADR-0025, replaces the
+# back up (server running is fine — copy the *state* file, its *.journal*
+# sidecar and its *.quarantine* sidecar (ADR-0056; absent when nothing is
+# quarantined) together, never the .tmp; the autosave, ADR-0025, replaces the
 # state file atomically by rename, so a copy taken at any moment is a
 # complete file — either the previous save or the new one):
 gcloud --quiet compute ssh risepir --command='cp ~/risepir-state.bin ~/risepir-state.bak && cp ~/risepir-state.journal ~/risepir-state.journal.bak'
@@ -773,7 +827,8 @@ what runs, and §3.7 records it end to end.
 ```bash
 sudo apt-get install -y caddy       # auto-provisions Let's Encrypt
 sudo cp ops/caddy/Caddyfile /etc/caddy/Caddyfile   # edit the hostname first
-sudo systemctl restart caddy
+caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+sudo systemctl restart caddy        # never `reload`: there is no admin API (§3.7)
 ```
 
 Serve **only** the PIR port (`:8645`) this way — it is what remote clients
@@ -846,11 +901,15 @@ requires. Every command below was executed as written.
 open and hand the client a second origin to trust; the same-origin shape is
 load-bearing, not incidental.
 
-The original origin, `private-eth-getbalance.duckdns.org`, is **still served
-alongside** it (both names are in one Caddy site block) so links that predate
-the move keep working. It is retained, not repointed elsewhere: a released
-DuckDNS subdomain can be claimed by anyone, and it appears in earlier evidence
-in this file.
+The original origin, `private-eth-getbalance.duckdns.org`, is **no longer
+served** (ADR-0066): it was kept alongside `demo.` for a while so old links
+would keep working, but its single bearer token (the DuckDNS update token)
+made it a weaker path for delivering the same cryptographic client, and the
+threat model already listed it as retired. The shipped `ops/caddy/Caddyfile`
+has one site block, `demo.risepir.org`. The name appears throughout the
+dated records below (§5.x, "Verified on the public origin") as the history it
+is; those commands were run against it and are not to be re-run. See "Edge
+hardening" below for the host-side cleanup.
 
 Nothing else is exposed: the firewall opens **only 80/443**, both listeners stay
 on `127.0.0.1`, and Caddy has no route to `:8545`.
@@ -918,7 +977,9 @@ misconfigured loop can lock you out for up to a week, so validate the whole
 path — DNS, `:80` reachability, proxy — against the staging CA, which is not
 rate-limited (browsers will warn; expected). Then remove the `acme_ca` line and
 **restart** for the real certificate — `systemctl restart caddy`, not
-`reload`. A reload does **not** re-issue across a CA change: storage is split
+`reload`. (Since ADR-0066 `reload` cannot work at all: the Caddyfile sets
+`admin off`, and `caddy reload` pushes the new config through the admin API.)
+A reload would also not re-issue across a CA change: storage is split
 per issuer on disk, but the in-memory cache is keyed by hostname and is not
 re-checked, so the reload silently issues nothing at all — no error, no
 attempt, just an empty journal (§5.9 measured 10+ minutes of it, then 5
@@ -931,6 +992,138 @@ tmux new-session -d -s risepir "cd ~/private-eth-getbalance && exec \
   ./target/release/risepir-rpc mainnet --partial --partial-capacity 1000000 \
   --web web --state ~/risepir-state.bin >> ~/server.log 2>&1"
 ```
+
+### Edge hardening (ADR-0066)
+
+`ops/caddy/Caddyfile` is the whole edge. What it does, and the operator steps
+that go with it (none of them can be done from the repo):
+
+**Caddy version.** `request_body { max_size }` needs **Caddy >= 2.10**. Run
+`caddy version` on the host first; the repo does not record what is installed.
+If it is older, upgrade (`sudo apt-get install --only-upgrade caddy`), which
+also picks up security fixes; the current stable release is 2.11.9 and the
+shipped file was validated with it. A one-line `request_body max_size 2MB` is
+silently accepted by the adapter *without* setting any limit, which is why the
+file uses the block form; check the adapted JSON (`caddy adapt`) if you edit it.
+
+**No admin API.** The global block sets `admin off`. The default admin
+endpoint on `127.0.0.1:2019` is unauthenticated and reachable by every local
+process, so a foothold in any of them could reconfigure the proxy or read the
+TLS keys (#69). The consequence: **every config change is
+`caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile`, then
+`sudo systemctl restart caddy`.** Never `systemctl reload caddy` — the
+packaged unit's `ExecReload` runs `caddy reload`, which needs the admin API;
+it fails with connection refused and leaves the running config untouched. A
+restart takes a few seconds; certificates persist in Caddy's data dir.
+
+**HSTS.** `demo.risepir.org` sends
+`Strict-Transport-Security: max-age=63072000; includeSubDomains` (#66), so a
+browser that has seen it once will not speak plain HTTP to the name and an
+on-path attacker can no longer strip TLS to serve a modified client. Two
+costs to know about. First, the pin is two years: **if the certificate ever
+lapses** (renewal needs the VM up; see "Certificate renewal" below), browsers
+that have the pin hard-fail with no click-through. That is the point for a
+code-delivery origin, but it makes a stopped-for-weeks VM visible rather than
+merely dead. If you want a staged rollout, set `max-age=300` for the first
+deploy and raise it afterwards. Second, there is no `preload` on `demo.`: the
+preload list is keyed on the registrable domain, so it is an apex decision
+(hstspreload.org says removal takes months), and the first-visit gap stays
+open for browsers that have never seen the header. `site/_headers` sends HSTS
+for the apex without `includeSubDomains` or `preload`.
+
+**Operator-only `/metrics` and `/status`.** Caddy answers `404` for
+`/metrics`, `/status`, `/status.js` and `/status.css` (#75); `/healthz` stays
+public. Read them on the host:
+
+```bash
+ssh <host> curl -s http://127.0.0.1:8645/metrics
+# or tunnel and open /status in a browser:
+ssh -L 8645:127.0.0.1:8645 <host>      # then http://127.0.0.1:8645/status
+```
+
+**One site, per-route limits.** Only `demo.risepir.org` is served. `/answer`,
+`/setup` and everything else are separate `handle` blocks with their own
+upstream pool, dial and response-header timeouts and `max_conns_per_host`
+(8 / 16 / uncapped), and global `servers { timeouts }` bound slow header and
+body readers (`read_header 10s`, `read_body 60s`, `write 30m`, `idle 2m`), plus
+a 2 MB request-body cap against the ~435 KB `/answer` body (#74, edge half;
+the server-side admission control is the next section). `/setup` is
+deliberately *not* given a low connection cap: Go's transport queues surplus
+requests without bound, so a few slow readers on a cap of 2-4 would starve
+every new bootstrap until the `write` timeout.
+
+**Rate limiting.** Standard Caddy has no rate-limit directive. The plugin
+(`caddy-ratelimit`) needs a custom binary (`xcaddy build`) on the host that
+holds the TLS keys; that is a supply-chain decision for the operator, not
+something this repo makes (source, version and signing of the build need
+vetting first), and it is not in the shipped config. Plugin-free options:
+
+1. the per-route caps and timeouts above (they bound in-flight work per
+   route, not per client);
+2. per-source-IP connection limits at the host firewall, e.g. an nftables
+   `ct count over N` drop on new connections to 443 keyed on `ip saddr` (and
+   `ip6 saddr` at /64). This bounds connections per address, not bytes
+   (HTTP/2 multiplexes many streams on one connection). The rule syntax is
+   not tested on this repo's host; treat it as an operator-owned step;
+3. an AWS Budgets alarm on data transfer: looping `/setup` is ~553 MB of
+   egress per download, about $0.05 each on a credit-funded account.
+
+**Post-deploy checks** (run from a machine that is not the host):
+
+```bash
+curl -sI https://demo.risepir.org | grep -i '^strict-transport-security'  # max-age=63072000; includeSubDomains
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/metrics        # 404
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/METRICS        # 404 (case variant)
+curl -s -o /dev/null -w '%{http_code}\n' --path-as-is 'https://demo.risepir.org/%6detrics'  # 404 (encoding variant)
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/status         # 404
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/healthz        # 200
+curl -s -m 5 http://demo.risepir.org:2019/config/ ; echo "exit=$?"                 # refused, not 200 (and on the host: curl 127.0.0.1:2019 -> refused)
+curl -sv https://private-eth-getbalance.duckdns.org 2>&1 | grep -i -E 'alert|handshake|ssl'  # TLS failure: no certificate for the name
+```
+
+**Retiring the DuckDNS name on the host** (operator-only; #71, #72):
+
+1. `sudo systemctl restart caddy` with the new Caddyfile; Caddy stops serving
+   and renewing the name.
+2. Remove the stored certificate *and its private key*:
+   `sudo rm -r /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/private-eth-getbalance.duckdns.org`
+   (the path is the Debian package default; confirm with `ls` first).
+3. At duckdns.org, delete the record and retire or rotate the token.
+4. On the box, delete `~/.duckdns-token` and `~/duckdns-update.sh`, and scrub
+   any unencrypted AMI/snapshot that captured them (#72).
+
+### Admission control on the PIR port (ADR-0068, #74)
+
+The server bounds the work a cheap request can cause, independent of Caddy
+(it holds for a port exposed directly with `--bind 0.0.0.0`). Nothing to
+configure; the numbers are constants in `risepir-http/src/node.rs`.
+
+| route | bound | when exceeded |
+|---|---|---|
+| `POST /answer` | 2 scans running (`ANSWER_MAX_RUNNING`), 16 waiting (`ANSWER_MAX_QUEUED`), scans on blocking threads off the runtime workers; body limit = exact query length + 4 KiB (~0.44 MiB at the deployed geometry, derived from the geometry, not configured) | **`503`, `Retry-After: 2`**, `Cache-Control: no-store`. Malformed bodies are `400` before they can take a queue place; a request whose client left while queued is not scanned |
+| `GET /sync` | 2 coalesce-and-encode jobs running (`SYNC_MAX_RUNNING`), off the store's lock; last 4 encoded responses memoized by `(from, to)` | waits for a slot (bounded by the 30 s request timeout, `408`); the `409` (outside the retained window, epoch) is unchanged and is decided before the memo |
+| `GET /setup` | 3 encoded bundles alive at once (`MAX_LIVE_SETUP_GENERATIONS`): the cached one plus any a slow reader, or a `Range` slice, still pins | a request that needs a regeneration gets **`503`, `Retry-After: 300`** instead of another ~553 MB buffer; existing downloads, other routes and `304`/`206` of the cached bundle are unaffected |
+
+What a `503` means for a client: the server is shedding load, nothing is
+wrong with the data; retry after the `Retry-After` seconds. The browser and the
+Rust client treat any non-2xx as an error and show it; they do not retry
+automatically. Behind Caddy the `/answer` pool is capped at 8 connections, so
+the server-side `503` mostly fires only if the port is reached some other way;
+what the cap buys behind Caddy is that scans no longer stall the runtime.
+
+New `/metrics` series (operator-only, ADR-0066): `risepir_answer_running`,
+`risepir_answer_queued`, `risepir_sync_running`, `risepir_setup_live_generations`
+(gauges) and `risepir_overload_refusals_total{route="answer"|"setup"}` (counter;
+refusals are also in `risepir_request_errors_total{class="Overloaded"}`).
+Worth alerting on: a rising refusal counter, and `risepir_setup_live_generations`
+sitting at 3 (a reader is pinning old bundles; the edge `write 30m` timeout cuts
+it).
+
+**Not covered, operator-owned:** per-client rate limits and quotas, and egress
+cost. Looping `/setup` is about $0.05 per download. Set an **AWS Budgets alarm**
+on data transfer for the account that runs the VM (a few minutes in the
+console, catches abuse within hours) and, optionally, the per-source connection
+limits above.
 
 ### Verified on the public origin (2026-07-26, block 25616255–25616318)
 
@@ -1042,10 +1235,103 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
 
 ## 4. Operational notes (the never-wrong-answer contract, operationally)
 
-- **`CRITICAL` in the log** (apply failure, reconcile mismatch, corrupt store):
-  following has stopped; serving continues at the last applied block. Fix =
-  re-bootstrap from a fresh snapshot (delete/replace the state file). Never
-  restart-and-hope into a drifted state.
+- **`CRITICAL` in the log** (apply failure, reconcile mismatch or
+  verified-read error, corrupt store, a panicked follow task): following has
+  stopped, and `GET /healthz` is `503` with `follow_exit_kind` and
+  `follow_exit_reason` saying which. `CRITICAL` is reserved for exactly the
+  things that stop following, stop answering, or detect corruption (ADR-0053),
+  so alerting on a `CRITICAL` line is (nearly) free of false positives. What
+  it means depends on the kind:
+  - `follow_exit_kind=dead` — the store is consistent at its head (an
+    `apply_block` failure such as `QuarantineFull` is all-or-nothing and
+    changed nothing; a full table by itself no longer stops following, see
+    the quarantine bullet below). It keeps answering at that block,
+    increasingly stale. Fix = re-bootstrap from a fresh snapshot
+    (delete/replace the state file).
+  - `follow_exit_kind=integrity` — state already applied may be wrong (a
+    reconcile mismatch that survived its re-check, a corrupt stored value, a
+    panicked follow task, a prefetch block-number inconsistency). The server
+    **fails closed** (ADR-0054): `/answer`, `/sync`, `/delta/{block}`,
+    `/setup`, `/head` and `/recent` answer `503` with `Retry-After: 3600` and
+    the body `halted: <kind> at block <n>` (`/healthz`, `/mode`, `/metrics`
+    and the status page stay up; `/healthz` carries `integrity_halt_*` lines
+    with the cause); the JSON-RPC front end returns `-32000 "server
+    halted: ..."`; no state or journal is written again, the shutdown save
+    included; and a `<state>.halted` marker is written beside the state file.
+    **Recovery is a re-bootstrap:** delete the state file and restart. The
+    marker is then cleared automatically (a marker with no state file beside
+    it is stale). While the marker *and* the state file both exist a start
+    prints the marker and exits with status 78 (`RestartPreventExitStatus=78`
+    in the systemd unit stops a restart loop on it). After an investigation
+    that concludes the halt was spurious, an operator may instead delete the
+    marker alone — deliberately, never by a restart-and-hope. Do not copy a
+    halted state file or its journal aside as a backup to restore from: it
+    holds the suspect block. A confirmed mismatch means downtime until the
+    re-bootstrap finishes; that is the price of never serving a store known
+    to disagree with an independent provider. A mismatch is re-checked once
+    (the reference is fetched again and our store re-read) before it halts,
+    so a single transient provider disagreement logs `DEGRADED` and does not.
+- **Quarantined keys (ADR-0056).** A key the server cannot place (a full
+  candidate bucket pair, forceable by a grind of at least 2^49) or cannot tell
+  apart from another (an identity alias, about 2^44.5) no longer stops
+  following. It goes into a public, capped (1024) quarantine set and every
+  client refuses to answer for it. What you see:
+  - a `CRITICAL ... quarantined key 0x<hash> ...` log line **for every
+    insertion** — an attack or capacity signal, so page on it; the bootstrap
+    ingest logs the same for rows it quarantines;
+  - `GET /healthz` is still `200` with `degraded=quarantine` and
+    `quarantined_keys=<n>`; `GET /metrics` has `risepir_quarantined_keys`;
+  - `GET /quarantine` lists the hashes (`count:u32-le ‖ count × 32B`), and
+    `/answer`, `/head`, `/setup`, `/sync` carry `x-risepir-quarantine: <n>`;
+  - past 1024 keys the block is rejected (`QuarantineFull`) and following
+    stops as `follow_exit_kind=dead`; re-bootstrap after looking at the list.
+
+  The set lives in a `<state>.quarantine` sidecar beside the state file
+  (`"RPQ" ‖ version ‖ count:u32-le ‖ count × 32B`). It is written atomically
+  and fsynced **before** the journal record of any block that added entries
+  and before every base save, so it is never older than base plus journal.
+  **Copy it with the state file and journal** when taking a backup, and
+  restore the three together: a base without its sidecar would serve a
+  quarantined key as an ordinary account. A malformed sidecar makes the next
+  start refuse with a message naming the file; do not delete it to get past
+  that unless you mean to re-bootstrap. When the state file is gone the
+  sidecar is stale and is removed at the next start, and the snapshot ingest
+  recomputes the set. The saver writes nothing while the deployment is
+  integrity-halted. A quarantined key stays so until a re-bootstrap. Ship the
+  current wasm: an old page ignores the header and is unsafe only for a
+  quarantined key. The ingest now runs every row through the verified
+  fp ∧ `key_tag` scan (one extra bucket scan per row, small next to the
+  16-minute ingest).
+- **A `reconcile BLOCK MISMATCH` halt (ADR-0060)** means the reference's copy of
+  a checkpointed block differs from the feed's in the named way (`hash`,
+  `parentHash`, `transactions`, `withdrawals`, or `sender completeness`), and
+  still did after one re-fetch. It halts exactly like a balance mismatch
+  (`503`, `<state>.halted`, exit 78 on restart): re-bootstrap from a different
+  feed. A `null`, failed or slow reference block is never a halt; look for
+  `block cross-check` lines and `degraded=reference_behind` instead.
+- **`--reconcile-every N` is a mean interval, not a cadence (ADR-0059).** Each
+  applied block independently runs a checkpoint with probability `1/N`, so the
+  checked blocks are unpredictable (a fixed cadence told a lying feed which
+  blocks to behave on); `1` checks every block, `0` turns the check off. A
+  checkpoint compares `--reconcile-samples` accounts drawn uniformly from the
+  block's touched set (not the lowest addresses), plus one withdrawal recipient
+  on a complete set. The defaults moved from `30` / `8` to `8` / `2`: about 900
+  checkpoints a day and 0.375-0.5 reference requests per block (partial /
+  complete), against 0.27 before: 0.25-0.375 balance requests plus, since
+  ADR-0060, one `eth_getBlockByNumber(n, true)` per checkpoint (a ~0.3-1 MB body, so
+  roughly 0.3-0.9 GB a day of extra download from the keyless reference;
+  up to 0.625-0.75 per block while the deferred reservoir drains). Expect more, shorter `reconcile at block ...`
+  lines (one per checkpoint) at irregular spacing. Raise `N` (e.g. `12`) to cut
+  the request rate to roughly the old one; the count of checkpoints per
+  `DEGRADED` escalation is unchanged, so the escalation now fires after ~32 min
+  of dark checkpoints on average rather than ~2 h.
+- **`DEGRADED` in the log** (ADR-0053) is the reconcile backstop being dark
+  for a long streak — a safety net is down, following and answering
+  continue. It was `CRITICAL` before ADR-0053, which is why the live log held
+  hundreds of benign `CRITICAL` lines from every catch-up. A streak made only
+  of catch-up *deferrals* (the deployment is further behind `finalized` than
+  the keyless reference provider serves) now logs one `INFO` line and is not
+  repeated. Grep `CRITICAL` to page; grep `DEGRADED` to look.
 - **`GET /healthz` now also reports the reconcile check's own health**
   (ADR-0027) — watch it, because the check can go completely dark (the
   independent provider refusing every fetch) without a single mismatch ever
@@ -1062,14 +1348,86 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   reconcile_checkpoints_total=231
   reconcile_consecutive_dark=0
   reconcile_halted=0
+  ...
+  follow_configured=1
+  follow_alive=1
+  follow_last_tick_unix=1785079806
+  follow_last_poll_unix=1785079806
+  follow_last_apply_unix=1785079800
+  follow_exit_kind=none
+  follow_exit_reason=none
+  degraded=none
+  integrity_halted=0
+  integrity_halt_kind=none
+  integrity_halt_block=0
+  integrity_halt_unix=0
+  integrity_halt_reason=none
+  quarantined_keys=0
   ```
-  The first line is always exactly `ok <head>`, unchanged; everything below
-  it is additive `key=value` lines. The signal to watch is a climbing
+  The first line is `ok <head>` whenever the deployment is healthy, unchanged;
+  everything below it is additive `key=value` lines, every one always
+  present. The signal to watch for the reconcile check is a climbing
   `reconcile_consecutive_dark` alongside a `reconcile_last_success_unix` that
-  stops advancing — the log itself already escalates to `CRITICAL` at 20
-  consecutive dark checkpoints (~2h, `mainnet.rs`'s
-  `DARK_ESCALATION_THRESHOLD`), so this need not be polled continuously, but
-  a dashboard on these fields catches it sooner.
+  stops advancing — the log itself escalates at 20 consecutive dark
+  checkpoints (~2h at the original one-per-30-blocks cadence, ~32 min at the
+  ADR-0059 default of one per 8 blocks on average, `DARK_ESCALATION_THRESHOLD`) with a `DEGRADED` line, so
+  this need not be polled continuously, but a dashboard on these fields
+  catches it sooner.
+- **`GET /healthz` is a tri-state probe (ADR-0053).** Alert on the status
+  code, not the body:
+  - **`200`, first line `ok <head>`** — healthy. The `degraded=` line may
+    still name something to look at without failing the probe:
+    `reconcile_dark` (a dark streak of failed fetches at the escalation
+    threshold), `reconcile_catchup` (the streak is only catch-up deferrals),
+    `reference_behind` (the reference answered `null` for 5 consecutive
+    checkpointed blocks the feed calls finalized: a lagging reference or a lying
+    feed, ADR-0060), `crosscheck_dark` (the reference-block cross-check could not
+    complete for 20 consecutive checkpoints),
+    `journal_broken`, `quarantine` (a non-empty quarantine set, ADR-0056),
+    `reconcile_not_configured` (a follow deployment run with
+    `--reconcile-every 0`). `degraded=none` otherwise.
+  - **`503`, first line `unhealthy <reason>[,<reason>…] <head>`** — any of:
+    `reconcile_halted` (a reconcile mismatch or verified-read error) or
+    `integrity_halted` (any other integrity halt, ADR-0054 — the data routes
+    answer `503` too; the `integrity_halt_*` lines below `degraded=` say
+    which kind, at which block, and why);
+    `follow_stopped_dead` / `follow_stopped_integrity` (the loop stopped, see
+    `follow_exit_kind` / `follow_exit_reason` and the `CRITICAL` bullet above);
+    `follow_not_alive` (the loop ended or panicked); `apply_stalled` (behind
+    `finalized`, and no block applied for 900 s); `finalized_poll_stale` (caught
+    up, and no successful `finalized` poll for 900 s). A request that cannot
+    take the store's read lock in time also fails (the existing request
+    timeout).
+  - It is deliberately **not lag-based**: a legitimate catch-up, hours behind
+    `finalized` but applying blocks all the while, stays `200`. Alert on lag
+    from `GET /metrics` instead (`risepir_block_lag` high for a long time and
+    not shortly after a start). The 900 s windows sit above the 2-3 minute
+    inline state saves; a fresh process is measured from its own start until
+    its first poll/apply, so it is not born unhealthy.
+  - `mock` / `demo` run no follow loop, so every follow check is skipped:
+    `follow_configured=0`, `GET /healthz` stays `200`.
+  - `GET /metrics` mirrors this: `risepir_follow_configured`,
+    `risepir_follow_alive`, `risepir_follow_last_apply_unix`,
+    `risepir_follow_last_poll_unix`, and `risepir_healthy` (1 exactly when
+    `/healthz` would answer `200`); `risepir_integrity_halted` (ADR-0054) is 1
+    once the data routes answer `503`, whatever raised the halt, while
+    `risepir_reconcile_halted` stays 1 only for a reconcile-raised one;
+    `risepir_quarantined_keys` (ADR-0056) is the quarantine set's size.
+  - **Zero-by-absence confirmation (ADR-0061).** An account the feed's trace
+    lists in `pre` and omits from `post` is set to `0`; the follow loop confirms
+    it against the reference before applying the block. `GET /metrics` counts
+    them: `risepir_feed_zeroed_by_absence_total` (the real frequency of the rule,
+    measured at roughly 5 per 100 blocks on 2026-11-22, all pre-funded same-transaction create-and-destroy addresses),
+    `risepir_feed_zeroed_confirmed_total`, `risepir_feed_zeroed_contradicted_total`
+    (the block was held back; rising while `risepir_follow_last_apply_unix` stands
+    still means a backend traces differently from the reference),
+    `risepir_feed_zeroed_unconfirmed_total` and the gauge
+    `risepir_feed_zeroed_priority_queue_len` (zeros applied while the reference
+    was dark or too far behind, waiting for the next checkpoint). Each zeroed
+    address also logs one `INFO: feed: block N: 0x.. zeroed by absence, <verdict>`
+    line. Three contradictions at one height stop following as `dead` (the store is
+    consistent; reorder the feed endpoints and restart, no re-bootstrap); a queued
+    zero the reference later contradicts is a reconcile mismatch and halts.
 - **`GET /metrics` and `GET /status` (ADR-0039)** answer "is the follow loop
   behind, and by how much" without SSH-ing in and tailing a log — the gap
   that took 35 minutes to close by hand on 2026-07-28. `/metrics` is
@@ -1082,18 +1440,28 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   name, never a formatted message), store occupancy, `/setup` cache
   regenerations, state-save/journal outcomes, and every `reconcile_*`
   field above, as proper gauges/counters instead of `key=value` text.
-  `curl -s <host>:8645/metrics` works from any box with network access to
-  the PIR port. `/status` (served only with `--web`, same mechanism as the
-  browser front end) is the same data as a small page that polls
-  `/metrics` every 5 s — open it in a browser instead of reaching for
-  `curl`. Both are public wherever Caddy proxies the whole PIR port, as it
-  already does (§3.7) — every field is an aggregate, never per-query, but
-  see `docs/threat-model.md` §5/§8 for what publishing them means for this
-  deployment's traffic-analysis posture, and `ops/caddy/Caddyfile`'s
-  commented-out stanza for taking public exposure back without touching
-  the binary.
+  `curl -s http://127.0.0.1:8645/metrics` on the host works. `/status`
+  (served only with `--web`, same mechanism as the browser front end) is the
+  same data as a small page that polls `/metrics` every 5 s — open it in a
+  browser over an SSH tunnel instead of reaching for `curl`. **Both are
+  operator-only (ADR-0066, amending ADR-0039):** the server itself still
+  serves them on the PIR port, but `ops/caddy/Caddyfile` answers `404` for
+  them at the edge, because the per-route request counters and latency
+  histogram would otherwise let anyone who polls them count and time other
+  users' queries (`docs/threat-model.md` §5/§8). Without Caddy in front (a
+  bare `:8645` bind exposed some other way) they are public again; anything
+  that exposes the PIR port must keep that rule (post-deploy checks, §3.7).
 - **Transient feed errors** (rate limits, truncated bodies) retry the same block
   forever and are routine on keyless tiers; only evidence of *drift* halts.
+  Every feed request is bounded (ADR-0057): a total deadline (trace 120 s, block
+  60 s, everything else 15 s) and a body cap (trace 128 MiB, block 32 MiB,
+  everything else 256 KiB). A trickling provider logs `timed out (total
+  deadline ...)`; an oversized one logs `response exceeded N bytes`. Either
+  falls through to the next configured endpoint like any other failure. A
+  trace body over 10 MB also logs its size (`risepir-feed: debug_traceBlockByNumber
+  body from <url> was N bytes`): if you see that line, check it against the cap before
+  raising `--prefetch`. A reconcile checkpoint stops fetching after 60 s
+  (a slow reference provider shows up as a dark checkpoint).
 - **Replay safety**: tx-derived changes are absolute post-state values, so
   re-applying an already-included block is harmless — with one exception:
   withdrawal credits are relative, which is why `--snapshot-block` must not
@@ -1142,7 +1510,9 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     headers to `POST /answer` — both data-independent by construction
     (ADR-0039's timing-side-channel analysis: the matvec folds over the
     whole segment regardless of query content), so exposing them adds no
-    new side channel.
+    new side channel. The browser page shows `x-risepir-answer-compute-ns`
+    as "Server compute" in its wire panel when present, and the public demo
+    has run with the flag since 2026-10-06 (ADR-0039 §2 amendment).
   - `risepir-rpc time-setup --state <file> [--out <json-path>]`: loads a
     state file exactly like `mainnet --state` does, times a full PIR setup
     recompute over it (`setup_seconds`, the C13 number), and — the
@@ -1676,7 +2046,9 @@ forbidden to offer, demonstrated live again on the new geometry.
 **The in-loop backstop returned the moment it could**:
 `reconcile at block 25626210: 8 account(s) exact vs independent provider`. It
 had been dark for **432 consecutive checkpoints**, and ADR-0027 escalated that
-from `WARNING` to **21 `CRITICAL` lines** on the way — which is the point of
+from `WARNING` to **21 `CRITICAL` lines** on the way (since ADR-0053 that
+escalation logs `DEGRADED`, or one `INFO` line for a pure catch-up, and
+`CRITICAL` is reserved for what stops following) — which is the point of
 that ADR: §5.3's run produced 685 silent fetch failures and read as clean.
 Across the entire run: **zero balance mismatches, zero halts.** Every one of
 those 21 `CRITICAL`s is about the *checker* being unavailable, never about an
@@ -1977,7 +2349,7 @@ mattered.
 reconcile 8/8 exact per checkpoint with `risepir_reconcile_consecutive_dark` 0
 and zero mismatches ever, 47 saves and `risepir_state_save_failures_total` 0.
 The 21 `CRITICAL` lines in the log are all §5.4's catch-up dark-reconcile
-window, long since recovered.
+window, long since recovered (a build with ADR-0053 logs that as `DEGRADED`/`INFO`).
 
 **(1) Eight front-end routes were served outside the metrics layer.**
 `Router::layer` wraps only the routes registered *before* it is called, and
@@ -2588,7 +2960,8 @@ no net gain over depth 4 — exactly the risk the prefetch PR's review had
 flagged — so the catch-up ran at **`--prefetch 4`** for the remainder
 (switched to depth 8 at 19:15 UTC, back to depth 4 at 19:40 UTC). While
 deep in catch-up, `GET /healthz`'s reconcile fields sat dark long enough to
-repeatedly hit ADR-0027's `CRITICAL` escalation — expected during a deep
+repeatedly hit ADR-0027's escalation (then logged `CRITICAL`, now
+`DEGRADED`/`INFO`, ADR-0053) — expected during a deep
 catch-up (the loop never halts on it), not a regression; reconcile is not
 treated as verified until it is seen green with the deployment at the head.
 

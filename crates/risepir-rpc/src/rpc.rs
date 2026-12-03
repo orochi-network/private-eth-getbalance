@@ -25,6 +25,14 @@
 //! path, which returns the upstream's raw response — status, body, and
 //! (best-effort) content type — completely unwrapped, since forwarding
 //! promises the caller an unmodified upstream reply.
+//!
+//! # Who may call it
+//!
+//! Every request first passes the `rpc_guard` middleware: a `Host`
+//! allowlist (anti-rebinding), an `Origin` allowlist, and a required
+//! `Content-Type: application/json`, so a visited web page can neither drive
+//! the port with a no-preflight `text/plain` POST nor read it after DNS
+//! rebinding (ADR-0067, #73).
 
 use std::sync::Arc;
 
@@ -39,6 +47,7 @@ use serde_json::{json, Value};
 
 use crate::error::RpcError;
 use crate::private_eth::PrivateEth;
+pub use crate::rpc_guard::RpcGuard;
 
 /// The only methods this deployment ever answers itself. Anything else
 /// either 501s (no proxy configured) or is forwarded verbatim (proxy
@@ -49,6 +58,31 @@ const KNOWN_METHODS: [&str; 4] = [
     "net_version",
     "eth_blockNumber",
 ];
+
+/// Methods the proxy never forwards, matched as **prefixes**: anything that
+/// signs, sends from a node-held account, or enumerates the upstream's
+/// accounts. Only matters when the upstream is a local node with unlocked
+/// accounts (ADR-0067); kept as one list so it is one line to extend.
+/// `eth_sign` also covers `eth_signTransaction` and `eth_signTypedData*`.
+const PROXY_DENIED_PREFIXES: [&str; 4] = [
+    "eth_sendTransaction",
+    "eth_sign",
+    "eth_accounts",
+    "eth_coinbase",
+];
+
+/// The method namespaces the proxy forwards (ADR-0067): everything else
+/// (`personal_`, `admin_`, `debug_`, `miner_`, ...) is refused as if it did
+/// not exist.
+const PROXY_ALLOWED_PREFIXES: [&str; 3] = ["eth_", "net_", "web3_"];
+
+/// Upper bound on a proxied upstream response body.
+const PROXY_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+
+fn proxy_method_allowed(method: &str) -> bool {
+    PROXY_ALLOWED_PREFIXES.iter().any(|p| method.starts_with(p))
+        && !PROXY_DENIED_PREFIXES.iter().any(|p| method.starts_with(p))
+}
 
 /// One JSON-RPC 2.0 error object (`{"code":.., "message":..}`).
 struct JsonRpcError {
@@ -120,11 +154,30 @@ impl From<RpcError> for JsonRpcError {
                 -32000,
                 "value decode failed (checksum mismatch); refusing to return a possibly-corrupted balance",
             ),
+            // ADR-0064: the response failed the noise-margin self-check —
+            // corrupted, tampered, or decoded against a wrong hint. Never a
+            // result: before the check this read as a silent `0x0`.
+            RpcError::IntegrityFailed => Self::new(
+                -32000,
+                "response failed the integrity self-check (possible corruption or tampering); \
+                 refusing to answer. If this persists, restart the client to fetch a fresh hint.",
+            ),
             RpcError::Stalled => Self::new(
                 -32000,
                 "client fell out of the server's retained delta window; an automatic re-bootstrap \
                  was attempted and did not resolve it either (the server is advancing faster than \
                  a fresh bootstrap can catch up); restarting this client is required",
+            ),
+            // ADR-0056: the server published this key in its quarantine list
+            // (unplaceable, or an identity alias of another account). Its
+            // PIR read is not a balance — never 0x0, never another account's
+            // number.
+            RpcError::Quarantined => Self::new(
+                -32000,
+                "balance unavailable: the server has quarantined this account (it could not be \
+                 placed or told apart from another account in the filter, so a private read of it \
+                 is meaningless — 0x0 or another account's balance would be a wrong answer, and \
+                 this endpoint never returns one)",
             ),
             RpcError::NotInTrackedSet => Self::new(
                 -32000,
@@ -132,6 +185,27 @@ impl From<RpcError> for JsonRpcError {
                  accounts whose balance changed since bootstrap are served — 0x0 would be a guess, \
                  and this endpoint never guesses)",
             ),
+            // ADR-0054: the PIR server has raised an integrity halt and
+            // answers `503 halted: <kind> at block <n>` on every data
+            // route (`/head` is the first one a lookup calls). Say so
+            // plainly rather than as an opaque "internal error".
+            RpcError::Pir(risepir_http::ClientError::Status { status: 503, body })
+                if body.starts_with("halted:") =>
+            {
+                let what: String = body["halted:".len()..]
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect();
+                Self::new(
+                    -32000,
+                    format!(
+                        "server halted:{what} — the deployment's integrity check failed, so it has \
+                         stopped answering until its operator re-bootstraps it; refusing to return a \
+                         balance that may be wrong"
+                    ),
+                )
+            }
             other => Self::internal(other),
         }
     }
@@ -155,16 +229,37 @@ const MAX_RPC_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 const RPC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Build the JSON-RPC axum router: a single `POST /`, body-capped and
-/// time-bounded (threat model §3 applies to this listener too).
-pub fn router(state: Arc<PrivateEth>) -> Router {
-    Router::new()
+/// time-bounded (threat model §3 applies to this listener too), behind the
+/// `rpc_guard` middleware as its outermost layer (ADR-0067).
+///
+/// CORS preflight is answered only when `guard.allow_origins` is non-empty,
+/// and only for exactly those origins; otherwise no CORS header is ever sent.
+pub fn router(state: Arc<PrivateEth>, guard: RpcGuard) -> Router {
+    let mut app = Router::new()
         .route("/", post(handle))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_RPC_BODY_BYTES))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             RPC_REQUEST_TIMEOUT,
-        ))
-        .with_state(state)
+        ));
+    let origins: Vec<axum::http::HeaderValue> = guard
+        .allow_origins
+        .iter()
+        .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
+        .collect();
+    if !origins.is_empty() {
+        app = app.layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+                .allow_methods([axum::http::Method::POST])
+                .allow_headers([axum::http::header::CONTENT_TYPE]),
+        );
+    }
+    app.layer(axum::middleware::from_fn_with_state(
+        Arc::new(guard),
+        crate::rpc_guard::guard,
+    ))
+    .with_state(state)
 }
 
 /// `POST /`: the one JSON-RPC entry point. Never panics on malformed
@@ -190,6 +285,9 @@ async fn handle(State(state): State<Arc<PrivateEth>>, body: Bytes) -> Response {
 
     if !KNOWN_METHODS.contains(&method.as_str()) {
         return match state.proxy_upstream() {
+            Some(_) if !proxy_method_allowed(&method) => {
+                Json(envelope(id, Err(JsonRpcError::method_not_found()))).into_response()
+            }
             Some(upstream) => proxy_forward(state.proxy_http(), upstream, body).await,
             None => Json(envelope(id, Err(JsonRpcError::method_not_found()))).into_response(),
         };
@@ -318,6 +416,10 @@ fn envelope(id: Value, result: Result<Value, JsonRpcError>) -> Value {
 /// (best-effort) `Content-Type` — never re-wrapped in this crate's own
 /// envelope (`docs/plan.md` ADR-0012's opt-in leak path: the caller was
 /// promised the *upstream's* answer, unmodified).
+///
+/// Every failure the caller sees is a **fixed string**: the upstream URL may
+/// carry an API key (`https://.../v3/<KEY>`), and `reqwest` errors embed it.
+/// The detail goes to the operator's log with the URL stripped (ADR-0067).
 async fn proxy_forward(http: &reqwest::Client, upstream: &str, body: Bytes) -> Response {
     let sent = http
         .post(upstream)
@@ -326,16 +428,27 @@ async fn proxy_forward(http: &reqwest::Client, upstream: &str, body: Bytes) -> R
         .send()
         .await;
 
-    let resp = match sent {
+    let mut resp = match sent {
         Ok(r) => r,
         Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("proxy_upstream request failed: {e}"),
-            )
-                .into_response()
+            logln!(
+                "risepir-rpc: proxy_upstream request failed: {}",
+                e.without_url()
+            );
+            return proxy_fail("proxy_upstream request failed");
         }
     };
+
+    // The client never follows redirects (a 307/308 would re-POST the
+    // wallet's body to a host the operator never chose); say so rather than
+    // hand the caller a bodiless 3xx.
+    if resp.status().is_redirection() {
+        logln!(
+            "risepir-rpc: proxy_upstream answered {}; redirects are not followed",
+            resp.status()
+        );
+        return proxy_fail("proxy_upstream answered with a redirect (not followed)");
+    }
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp
@@ -344,23 +457,52 @@ async fn proxy_forward(http: &reqwest::Client, upstream: &str, body: Bytes) -> R
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    match resp.bytes().await {
-        Ok(bytes) => {
-            let mut out = (status, bytes.to_vec()).into_response();
-            if let Some(ct) = content_type {
-                if let Ok(header_value) = axum::http::HeaderValue::from_str(&ct) {
-                    out.headers_mut()
-                        .insert(axum::http::header::CONTENT_TYPE, header_value);
-                }
-            }
-            out
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            format!("proxy_upstream response body read failed: {e}"),
-        )
-            .into_response(),
+    // Bounded read: refuse a declared oversize body unread, and count the
+    // stream so a body with no (or a lying) length is cut at the cap.
+    if resp
+        .content_length()
+        .is_some_and(|n| n > PROXY_MAX_RESPONSE_BYTES as u64)
+    {
+        logln!("risepir-rpc: proxy_upstream response over the {PROXY_MAX_RESPONSE_BYTES}-byte cap");
+        return proxy_fail("proxy_upstream response too large");
     }
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > PROXY_MAX_RESPONSE_BYTES {
+                    logln!(
+                        "risepir-rpc: proxy_upstream response over the \
+                         {PROXY_MAX_RESPONSE_BYTES}-byte cap"
+                    );
+                    return proxy_fail("proxy_upstream response too large");
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                logln!(
+                    "risepir-rpc: proxy_upstream response read failed: {}",
+                    e.without_url()
+                );
+                return proxy_fail("proxy_upstream response read failed");
+            }
+        }
+    }
+
+    let mut out = (status, bytes).into_response();
+    if let Some(ct) = content_type {
+        if let Ok(header_value) = axum::http::HeaderValue::from_str(&ct) {
+            out.headers_mut()
+                .insert(axum::http::header::CONTENT_TYPE, header_value);
+        }
+    }
+    out
+}
+
+/// A `502` with a fixed, caller-safe body.
+fn proxy_fail(what: &'static str) -> Response {
+    (StatusCode::BAD_GATEWAY, what).into_response()
 }
 
 #[cfg(test)]
@@ -425,6 +567,35 @@ mod tests {
         );
         assert!(classify_block_param("banana", 42).is_err());
         assert!(classify_block_param("0xzz", 42).is_err());
+    }
+
+    #[test]
+    fn proxy_method_allowlist() {
+        for ok in [
+            "eth_gasPrice",
+            "eth_call",
+            "eth_sendRawTransaction",
+            "net_listening",
+            "web3_clientVersion",
+        ] {
+            assert!(proxy_method_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "eth_sendTransaction",
+            "eth_sign",
+            "eth_signTransaction",
+            "eth_signTypedData",
+            "eth_signTypedData_v4",
+            "eth_accounts",
+            "eth_coinbase",
+            "personal_unlockAccount",
+            "admin_peers",
+            "debug_traceCall",
+            "ETH_sign",
+            "",
+        ] {
+            assert!(!proxy_method_allowed(bad), "{bad}");
+        }
     }
 
     #[test]
