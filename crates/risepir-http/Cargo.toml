@@ -42,7 +42,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"]
 # ADR-0028, which found it never bounded body transfer at all and made the
 # memory hazard it targeted O(live generations) instead, bounded by ADR-0068;
 # see those ADRs and `risepir-http::node`'s route-building comment.)
-tower-http = { version = "0.6", features = ["timeout"] }
+tower-http = { version = "0.7", features = ["timeout"] }
 
 # Stage 0.4: the async counterpart to this crate's own axum server —
 # `client` drives the RisePIR HTTP transport from the JSON-RPC front end
